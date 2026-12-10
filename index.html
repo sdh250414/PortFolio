@@ -8,8 +8,17 @@
 </head>
 <body>
 	<div class="drag-container" id="dragContainer">
-		<div class="expand-overlay" id="expandOverlay"></div>
-		<div class="target-zone" id="targetZone">
+		<div class="intro-curtain" id="introCurtain"></div>
+		<div class="intro-dim-overlay" id="introDimOverlay"></div>
+
+		<div class="intro-lamp-actor" id="introLampActor">
+			<div class="intro-cord" id="introCord"></div>
+			<img src="Image/light-off.png" alt="Intro Light Switch" class="intro-lamp-img" id="introLampImg">
+		</div>
+
+		<canvas class="expand-canvas" id="expandCanvas"></canvas>
+
+		<div class="follower control-box" id="pipControlBox">
 			<img src="Image/light-off.png" 
 			     data-off-src="Image/light-off.png" 
 			     data-on-src="Image/light-on.png" 
@@ -18,11 +27,47 @@
 			     class="pip-control-img">
 		</div>
 
-		<img src="Image/square.png" alt="Follower 1" class="follower" id="follower1">
-		<img src="Image/square.png" alt="Follower 2" class="follower" id="follower2">
-		<img src="Image/square.png" alt="Follower 3" class="follower" id="follower3">
-		<img src="Image/square.png" alt="Follower 4" class="follower" id="follower4">
-		<img src="Image/square.png" alt="Follower 5" class="follower" id="follower5">
+		<div class="follower game-box" id="follower1" data-game-src="Portfolios/bloom.html" data-game-title="Bloom">
+			<div class="game-viewport">
+				<iframe src="Portfolios/bloom.html?mode=preview&fps=24&dpr=0.6" title="Bloom" class="game-frame" loading="eager"></iframe>
+			</div>
+			<div class="game-interaction-shield"></div>
+		</div>
+
+		<div class="follower game-box" id="follower2" data-game-src="Portfolios/pulse.html" data-game-title="Pulse">
+			<div class="game-viewport">
+				<iframe src="Portfolios/pulse.html?mode=preview&fps=24&dpr=0.6" title="Pulse" class="game-frame" loading="eager"></iframe>
+			</div>
+			<div class="game-interaction-shield"></div>
+		</div>
+
+		<div class="follower game-box" id="follower3" data-game-src="Portfolios/stacking.html" data-game-title="Stacking">
+			<div class="game-viewport">
+				<iframe src="Portfolios/stacking.html?mode=preview&fps=24&dpr=0.6" title="Stacking" class="game-frame" loading="eager"></iframe>
+			</div>
+			<div class="game-interaction-shield"></div>
+		</div>
+
+		<div class="follower game-box" id="follower4" data-game-src="Portfolios/tornado.html" data-game-title="Tornado">
+			<div class="game-viewport">
+				<iframe src="Portfolios/tornado.html?mode=preview&fps=24&dpr=0.6" title="Tornado" class="game-frame" loading="eager"></iframe>
+			</div>
+			<div class="game-interaction-shield"></div>
+		</div>
+
+		<div class="follower game-box" id="follower5" data-game-src="Portfolios/wilderness.html" data-game-title="Wilderness">
+			<div class="game-viewport">
+				<iframe src="Portfolios/wilderness.html?mode=preview&fps=24&dpr=0.6" title="Wilderness" class="game-frame" loading="eager"></iframe>
+			</div>
+			<div class="game-interaction-shield"></div>
+		</div>
+
+		<a href="mailto:yuan20091112@gmail.com" class="contact-email" id="contactEmail" data-text="yuan20091112@gmail.com">yuan20091112@gmail.com</a>
+
+		<div class="fullscreen-game-overlay" id="fullscreenGameOverlay">
+			<div class="game-transition-flash" id="gameTransitionFlash"></div>
+			<button type="button" class="fullscreen-close-btn" id="fullscreenCloseBtn" aria-label="Close Game">✕</button>
+		</div>
 	</div>
 
 	<script src="index.js"></script>
