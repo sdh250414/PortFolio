@@ -1,0 +1,2298 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Wilderness</title>
+  <script src="preview-optimizer.js"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #1c2826;
+      touch-action: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: pointer;
+      outline: none;
+    }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+  <script>
+    /**
+     * ZERO-UI, ZERO-TEXT 3D WILD NATURE EXPLORATION
+     * Control a wild red fox across a rugged valley of mossy hills, pine forests,
+     * rocky crags, and a winding river. Awaken ancient cairns and dormant groves
+     * through presence and leaping to restore life, wildlife, and golden sunlight.
+     */
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // PROCEDURAL ORGANIC AUDIO ENGINE (Wind, Footsteps, Grass, Splash, Birds)
+      // =========================================================================
+      const NatureAudio = {
+        ctx: null,
+        master: null,
+        noiseBuffer: null,
+        windGain: null,
+        windFilter: null,
+        riverGain: null,
+        unlocked: false,
+
+        unlock() {
+          if (this.unlocked) {
+            if (this.ctx && this.ctx.state === 'suspended') {
+              this.ctx.resume();
+            }
+            return;
+          }
+          try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            this.ctx = new AudioCtx();
+            this.master = this.ctx.createGain();
+            this.master.gain.value = 0.55;
+            this.master.connect(this.ctx.destination);
+
+            const bufferSize = this.ctx.sampleRate * 4;
+            this.noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+            const data = this.noiseBuffer.getChannelData(0);
+            let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+            for (let i = 0; i < bufferSize; i++) {
+              const white = Math.random() * 2 - 1;
+              b0 = 0.99886 * b0 + white * 0.0555179;
+              b1 = 0.99332 * b1 + white * 0.0750759;
+              b2 = 0.96900 * b2 + white * 0.1538520;
+              b3 = 0.86650 * b3 + white * 0.3104856;
+              b4 = 0.55000 * b4 + white * 0.5329522;
+              b5 = -0.7616 * b5 - white * 0.0168980;
+              data[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.04;
+              b6 = white * 0.115926;
+            }
+
+            const windSrc = this.ctx.createBufferSource();
+            windSrc.buffer = this.noiseBuffer;
+            windSrc.loop = true;
+            this.windFilter = this.ctx.createBiquadFilter();
+            this.windFilter.type = 'bandpass';
+            this.windFilter.frequency.value = 320;
+            this.windFilter.Q.value = 1.4;
+            this.windGain = this.ctx.createGain();
+            this.windGain.gain.value = 0.18;
+            windSrc.connect(this.windFilter);
+            this.windFilter.connect(this.windGain);
+            this.windGain.connect(this.master);
+            windSrc.start();
+
+            const riverSrc = this.ctx.createBufferSource();
+            riverSrc.buffer = this.noiseBuffer;
+            riverSrc.loop = true;
+            const riverFilter = this.ctx.createBiquadFilter();
+            riverFilter.type = 'bandpass';
+            riverFilter.frequency.value = 950;
+            riverFilter.Q.value = 2.5;
+            this.riverGain = this.ctx.createGain();
+            this.riverGain.gain.value = 0.02;
+            riverSrc.connect(riverFilter);
+            riverFilter.connect(this.riverGain);
+            this.riverGain.connect(this.master);
+            riverSrc.start();
+
+            this.unlocked = true;
+          } catch (e) {
+            // Audio blocked or unsupported
+          }
+        },
+
+        updateEnvironment(time, riverProximity, speedRatio, awakenedRatio) {
+          if (!this.unlocked || !this.ctx) return;
+          const now = this.ctx.currentTime;
+          const gust = 260 + Math.sin(time * 0.45) * 110 + speedRatio * 180;
+          this.windFilter.frequency.setTargetAtTime(gust, now, 0.2);
+          this.windGain.gain.setTargetAtTime(0.14 + Math.sin(time * 0.3) * 0.05 + speedRatio * 0.08, now, 0.2);
+
+          const rVol = Math.max(0.01, riverProximity * 0.35);
+          this.riverGain.gain.setTargetAtTime(rVol, now, 0.25);
+
+          // Reduced bird chirp frequency
+          if (Math.random() < 0.0015 + awakenedRatio * 0.0045) {
+            this.playBirdChirp();
+          }
+        },
+
+        playFootstep(inWater) {
+          if (!this.unlocked || !this.ctx) return;
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+
+          if (inWater) {
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(320 + Math.random() * 240, now);
+            osc.frequency.exponentialRampToValueAtTime(680, now + 0.09);
+            gain.gain.setValueAtTime(0.12, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+          } else {
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(115 + Math.random() * 35, now);
+            osc.frequency.exponentialRampToValueAtTime(42, now + 0.06);
+            gain.gain.setValueAtTime(0.10, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+
+            // Grass rustle / swish layer when walking on grass
+            if (this.noiseBuffer) {
+              const grassSrc = this.ctx.createBufferSource();
+              grassSrc.buffer = this.noiseBuffer;
+
+              const highpass = this.ctx.createBiquadFilter();
+              highpass.type = 'highpass';
+              highpass.frequency.setValueAtTime(1900 + Math.random() * 600, now);
+
+              const bandpass = this.ctx.createBiquadFilter();
+              bandpass.type = 'bandpass';
+              bandpass.frequency.setValueAtTime(3100 + Math.random() * 900, now);
+              bandpass.Q.value = 1.6;
+
+              const grassGain = this.ctx.createGain();
+              const duration = 0.085 + Math.random() * 0.035;
+              grassGain.gain.setValueAtTime(0.001, now);
+              grassGain.gain.linearRampToValueAtTime(0.28 + Math.random() * 0.08, now + 0.018);
+              grassGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+              grassSrc.connect(highpass);
+              highpass.connect(bandpass);
+              bandpass.connect(grassGain);
+              grassGain.connect(this.master);
+
+              const maxOffset = Math.max(0.1, this.noiseBuffer.duration - 0.3);
+              grassSrc.start(now, Math.random() * maxOffset, duration + 0.02);
+            }
+          }
+
+          osc.connect(gain);
+          gain.connect(this.master);
+          osc.start(now);
+          osc.stop(now + 0.12);
+        },
+
+        playWaterSplash(entering) {
+          if (!this.unlocked || !this.ctx) return;
+          const now = this.ctx.currentTime;
+
+          const bodyOsc = this.ctx.createOscillator();
+          const bodyGain = this.ctx.createGain();
+          bodyOsc.type = 'sine';
+          if (entering) {
+            bodyOsc.frequency.setValueAtTime(210, now);
+            bodyOsc.frequency.exponentialRampToValueAtTime(68, now + 0.16);
+            bodyOsc.frequency.exponentialRampToValueAtTime(145, now + 0.28);
+          } else {
+            bodyOsc.frequency.setValueAtTime(130, now);
+            bodyOsc.frequency.exponentialRampToValueAtTime(260, now + 0.18);
+          }
+          bodyGain.gain.setValueAtTime(0.001, now);
+          bodyGain.gain.linearRampToValueAtTime(0.22, now + 0.02);
+          bodyGain.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
+          bodyOsc.connect(bodyGain);
+          bodyGain.connect(this.master);
+          bodyOsc.start(now);
+          bodyOsc.stop(now + 0.32);
+
+          if (this.noiseBuffer) {
+            const splashSrc = this.ctx.createBufferSource();
+            splashSrc.buffer = this.noiseBuffer;
+
+            const filter = this.ctx.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.setValueAtTime(entering ? 820 : 1150, now);
+            filter.frequency.exponentialRampToValueAtTime(entering ? 1950 : 2400, now + 0.14);
+            filter.Q.value = 1.3;
+
+            const splashGain = this.ctx.createGain();
+            const dur = entering ? 0.34 : 0.26;
+            splashGain.gain.setValueAtTime(0.001, now);
+            splashGain.gain.linearRampToValueAtTime(entering ? 0.45 : 0.34, now + 0.025);
+            splashGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+            splashSrc.connect(filter);
+            filter.connect(splashGain);
+            splashGain.connect(this.master);
+
+            const maxOffset = Math.max(0.1, this.noiseBuffer.duration - 0.5);
+            splashSrc.start(now, Math.random() * maxOffset, dur + 0.02);
+          }
+        },
+
+        playFishSplash(distance) {
+          if (!this.unlocked || !this.ctx) return;
+          const atten = Math.max(0, 1 - distance / 52);
+          if (atten <= 0.02) return;
+
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(260 + Math.random() * 80, now);
+          osc.frequency.exponentialRampToValueAtTime(85, now + 0.12);
+          osc.frequency.exponentialRampToValueAtTime(180, now + 0.21);
+
+          gain.gain.setValueAtTime(0.001, now);
+          gain.gain.linearRampToValueAtTime(0.14 * atten, now + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+          osc.connect(gain);
+          gain.connect(this.master);
+          osc.start(now);
+          osc.stop(now + 0.24);
+
+          if (this.noiseBuffer) {
+            const src = this.ctx.createBufferSource();
+            src.buffer = this.noiseBuffer;
+
+            const filter = this.ctx.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.setValueAtTime(1250, now);
+            filter.frequency.exponentialRampToValueAtTime(2500, now + 0.12);
+            filter.Q.value = 1.6;
+
+            const nGain = this.ctx.createGain();
+            nGain.gain.setValueAtTime(0.001, now);
+            nGain.gain.linearRampToValueAtTime(0.28 * atten, now + 0.018);
+            nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+
+            src.connect(filter);
+            filter.connect(nGain);
+            nGain.connect(this.master);
+
+            const maxOffset = Math.max(0.1, this.noiseBuffer.duration - 0.4);
+            src.start(now, Math.random() * maxOffset, 0.26);
+          }
+        },
+
+        playLeap() {
+          if (!this.unlocked || !this.ctx) return;
+          const now = this.ctx.currentTime;
+
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(145, now);
+          osc.frequency.exponentialRampToValueAtTime(340, now + 0.14);
+          osc.frequency.exponentialRampToValueAtTime(250, now + 0.22);
+
+          gain.gain.setValueAtTime(0.001, now);
+          gain.gain.linearRampToValueAtTime(0.16, now + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.23);
+
+          osc.connect(gain);
+          gain.connect(this.master);
+          osc.start(now);
+          osc.stop(now + 0.24);
+
+          if (this.noiseBuffer) {
+            const airSrc = this.ctx.createBufferSource();
+            airSrc.buffer = this.noiseBuffer;
+
+            const filter = this.ctx.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.setValueAtTime(520, now);
+            filter.frequency.exponentialRampToValueAtTime(1350, now + 0.16);
+            filter.Q.value = 1.4;
+
+            const airGain = this.ctx.createGain();
+            airGain.gain.setValueAtTime(0.001, now);
+            airGain.gain.linearRampToValueAtTime(0.18, now + 0.03);
+            airGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+
+            airSrc.connect(filter);
+            filter.connect(airGain);
+            airGain.connect(this.master);
+
+            const maxOffset = Math.max(0.1, this.noiseBuffer.duration - 0.4);
+            airSrc.start(now, Math.random() * maxOffset, 0.21);
+          }
+        },
+
+        playBirdChirp() {
+          if (!this.unlocked || !this.ctx) return;
+          const now = this.ctx.currentTime;
+          const notes = 2 + Math.floor(Math.random() * 2);
+          const baseFreq = 1650 + Math.random() * 900;
+          for (let i = 0; i < notes; i++) {
+            const t = now + i * 0.11;
+            const osc = this.ctx.createOscillator();
+            const gain = this.ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(baseFreq, t);
+            osc.frequency.exponentialRampToValueAtTime(baseFreq * (1.22 + Math.random() * 0.15), t + 0.05);
+            osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.92, t + 0.09);
+
+            gain.gain.setValueAtTime(0.001, t);
+            gain.gain.linearRampToValueAtTime(0.065, t + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.095);
+
+            osc.connect(gain);
+            gain.connect(this.master);
+            osc.start(t);
+            osc.stop(t + 0.1);
+          }
+        },
+
+        playAwakenWood(index) {
+          if (!this.unlocked || !this.ctx) return;
+          const now = this.ctx.currentTime;
+          const pentatonic = [196.00, 220.00, 261.63, 293.66, 329.63, 392.00, 440.00];
+          const root = pentatonic[index % pentatonic.length];
+          [1, 1.5, 2].forEach((mult, idx) => {
+            const t = now + idx * 0.08;
+            const osc = this.ctx.createOscillator();
+            const gain = this.ctx.createGain();
+            osc.type = idx === 0 ? 'triangle' : 'sine';
+            osc.frequency.setValueAtTime(root * mult, t);
+
+            gain.gain.setValueAtTime(0.001, t);
+            gain.gain.linearRampToValueAtTime(0.24 / (idx + 1), t + 0.025);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 1.4);
+
+            osc.connect(gain);
+            gain.connect(this.master);
+            osc.start(t);
+            osc.stop(t + 1.5);
+          });
+        }
+      };
+
+      // =========================================================================
+      // SCENE, RENDERER & ATMOSPHERIC LIGHTING
+      // =========================================================================
+      const scene = new THREE.Scene();
+      const skyColor = new THREE.Color(0x6e8b82);
+      const fogColor = new THREE.Color(0x7c988c);
+      scene.background = skyColor;
+      scene.fog = new THREE.FogExp2(fogColor.getHex(), 0.0115);
+
+      const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.2, 320);
+      const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
+      document.body.appendChild(renderer.domElement);
+
+      const hemiLight = new THREE.HemisphereLight(0xcfe4d8, 0x2c3b29, 0.72);
+      hemiLight.position.set(0, 60, 0);
+      scene.add(hemiLight);
+
+      const sunLight = new THREE.DirectionalLight(0xffe6b8, 1.45);
+      sunLight.position.set(45, 65, 35);
+      sunLight.castShadow = true;
+      sunLight.shadow.mapSize.width = 2048;
+      sunLight.shadow.mapSize.height = 2048;
+      sunLight.shadow.camera.near = 5;
+      sunLight.shadow.camera.far = 180;
+      const shadowBound = 55;
+      sunLight.shadow.camera.left = -shadowBound;
+      sunLight.shadow.camera.right = shadowBound;
+      sunLight.shadow.camera.top = shadowBound;
+      sunLight.shadow.camera.bottom = -shadowBound;
+      sunLight.shadow.bias = -0.0005;
+      scene.add(sunLight);
+      scene.add(sunLight.target);
+
+      // =========================================================================
+      // PROCEDURAL TERRAIN HEIGHTMAP & WINDING RIVER BED
+      // =========================================================================
+      const WORLD_SIZE = 280;
+      const WATER_LEVEL = -1.65;
+
+      function getRiverCenterX(z) {
+        return Math.sin(z * 0.026) * 26 + Math.cos(z * 0.011) * 14;
+      }
+
+      function getRiverDistance(x, z) {
+        return Math.abs(x - getRiverCenterX(z));
+      }
+
+      function getTerrainHeight(x, z) {
+        const macro = Math.sin(x * 0.024) * Math.cos(z * 0.024) * 7.5;
+        const medium = Math.sin(x * 0.065 + 1.2) * Math.sin(z * 0.058 + 0.5) * 2.4;
+        const detail = Math.cos((x + z) * 0.14) * 0.45;
+
+        const distFromCenter = Math.hypot(x, z);
+        const rim = Math.max(0, (distFromCenter - 95) * 0.38);
+
+        let h = macro + medium + detail + rim;
+
+        const rDist = getRiverDistance(x, z);
+        if (rDist < 18) {
+          const t = rDist / 18;
+          const smooth = t * t * (3 - 2 * t);
+          const bedDepth = -2.85;
+          h = bedDepth * (1 - smooth) + h * smooth;
+        }
+
+        return h;
+      }
+
+      const terrainGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 160, 160);
+      terrainGeo.rotateX(-Math.PI / 2);
+      const posAttr = terrainGeo.attributes.position;
+      const colors = new Float32Array(posAttr.count * 3);
+
+      const colDeepMoss = new THREE.Color(0x28422b);
+      const colLushGrass = new THREE.Color(0x476c38);
+      const colSunMoss = new THREE.Color(0x6b8742);
+      const colRiverStone = new THREE.Color(0x5b5c54);
+      const colHighRock = new THREE.Color(0x6a6c66);
+      const tempCol = new THREE.Color();
+
+      for (let i = 0; i < posAttr.count; i++) {
+        const vx = posAttr.getX(i);
+        const vz = posAttr.getZ(i);
+        const vy = getTerrainHeight(vx, vz);
+        posAttr.setY(i, vy);
+
+        const rDist = getRiverDistance(vx, vz);
+        if (vy < WATER_LEVEL + 0.55 || rDist < 6.8) {
+          tempCol.copy(colRiverStone).lerp(colDeepMoss, Math.max(0, (vy - WATER_LEVEL) / 1.4));
+        } else if (vy > 9.5) {
+          tempCol.copy(colLushGrass).lerp(colHighRock, Math.min(1, (vy - 9.5) / 7.5));
+        } else {
+          const patch = 0.5 + 0.5 * Math.sin(vx * 0.08) * Math.cos(vz * 0.08);
+          tempCol.copy(colDeepMoss).lerp(colLushGrass, patch);
+          if (vy > 3.0) {
+            tempCol.lerp(colSunMoss, Math.min(0.55, (vy - 3.0) / 6.0));
+          }
+        }
+
+        colors[i * 3] = tempCol.r;
+        colors[i * 3 + 1] = tempCol.g;
+        colors[i * 3 + 2] = tempCol.b;
+      }
+      terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      terrainGeo.computeVertexNormals();
+
+      const terrainMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.92,
+        metalness: 0.02,
+        flatShading: true
+      });
+      const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+      terrainMesh.receiveShadow = true;
+      scene.add(terrainMesh);
+
+      const waterGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 64, 64);
+      waterGeo.rotateX(-Math.PI / 2);
+      const waterMat = new THREE.MeshStandardMaterial({
+        color: 0x2b5b63,
+        emissive: 0x0c2229,
+        roughness: 0.18,
+        metalness: 0.35,
+        transparent: true,
+        opacity: 0.84
+      });
+      const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+      waterMesh.position.y = WATER_LEVEL;
+      waterMesh.receiveShadow = true;
+      scene.add(waterMesh);
+
+      // =========================================================================
+      // WILD FLORA, JAGGED ROCKS & SWAYING TALL GRASS (NO OVERLAP)
+      // =========================================================================
+      const colliders = [];
+      const placedTrees = [];
+      const placedRocks = [];
+
+      const landmarkCoords = [
+        { x: 0, z: -24 },
+        { x: 32, z: -14 },
+        { x: -34, z: -38 },
+        { x: 26, z: 34 },
+        { x: -38, z: 22 },
+        { x: 58, z: -48 },
+        { x: -62, z: -12 },
+        { x: 12, z: -68 },
+        { x: -16, z: 66 }
+      ];
+
+      const resolvedLandmarks = landmarkCoords.map((pt) => {
+        let lx = pt.x;
+        let lz = pt.z;
+        const ly = getTerrainHeight(lx, lz);
+        if (getRiverDistance(lx, lz) < 4.5 && ly < WATER_LEVEL - 0.8) {
+          lx += (lx >= getRiverCenterX(lz) ? 5.5 : -5.5);
+        }
+        return { x: lx, z: lz };
+      });
+
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x3b2c22, roughness: 0.95, flatShading: true });
+      const pineMat1 = new THREE.MeshStandardMaterial({ color: 0x1e3b28, roughness: 0.88, flatShading: true });
+      const pineMat2 = new THREE.MeshStandardMaterial({ color: 0x284b31, roughness: 0.88, flatShading: true });
+      const rockMat = new THREE.MeshStandardMaterial({ color: 0x5d615c, roughness: 0.92, flatShading: true });
+
+      function createPineTree(x, z, scale) {
+        const y = getTerrainHeight(x, z);
+        if (y < WATER_LEVEL + 0.45) return false;
+
+        const canopyRadius = 2.05 * scale;
+
+        if (Math.hypot(x, z) < 5.0 + canopyRadius) return false;
+
+        for (let i = 0; i < resolvedLandmarks.length; i++) {
+          const lm = resolvedLandmarks[i];
+          if (Math.hypot(x - lm.x, z - lm.z) < 6.0 + canopyRadius) return false;
+        }
+
+        for (let i = 0; i < placedTrees.length; i++) {
+          const other = placedTrees[i];
+          const minSpacing = (canopyRadius + other.canopyRadius) * 0.92;
+          if (Math.hypot(x - other.x, z - other.z) < minSpacing) return false;
+        }
+
+        for (let i = 0; i < placedRocks.length; i++) {
+          const rk = placedRocks[i];
+          if (Math.hypot(x - rk.x, z - rk.z) < canopyRadius * 0.7 + rk.r) return false;
+        }
+
+        const tree = new THREE.Group();
+        tree.position.set(x, y, z);
+
+        const trunkH = 2.6 * scale;
+        const trunk = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18 * scale, 0.34 * scale, trunkH, 6),
+          trunkMat
+        );
+        trunk.position.y = trunkH * 0.5;
+        trunk.castShadow = true;
+        trunk.receiveShadow = true;
+        tree.add(trunk);
+
+        const tiers = 4;
+        for (let i = 0; i < tiers; i++) {
+          const t = i / tiers;
+          const coneR = (1.95 - t * 1.15) * scale;
+          const coneH = (2.4 - t * 0.55) * scale;
+          const cone = new THREE.Mesh(
+            new THREE.ConeGeometry(coneR, coneH, 7),
+            i % 2 === 0 ? pineMat1 : pineMat2
+          );
+          cone.position.y = trunkH * 0.75 + i * 1.15 * scale;
+          cone.rotation.y = i * 0.9;
+          cone.castShadow = true;
+          cone.receiveShadow = true;
+          tree.add(cone);
+        }
+
+        scene.add(tree);
+        placedTrees.push({ x, z, canopyRadius });
+        colliders.push({ x, z, r: 0.42 * scale });
+        return true;
+      }
+
+      function createRock(x, z, scale) {
+        const y = getTerrainHeight(x, z);
+        if (y < WATER_LEVEL + 0.25) return false;
+
+        const rockRadius = 1.25 * scale;
+
+        if (Math.hypot(x, z) < 4.5 + rockRadius) return false;
+
+        for (let i = 0; i < resolvedLandmarks.length; i++) {
+          const lm = resolvedLandmarks[i];
+          if (Math.hypot(x - lm.x, z - lm.z) < 5.5 + rockRadius) return false;
+        }
+
+        for (let i = 0; i < placedRocks.length; i++) {
+          const other = placedRocks[i];
+          if (Math.hypot(x - other.x, z - other.z) < rockRadius + other.r + 0.8) return false;
+        }
+
+        const rockGroup = new THREE.Group();
+        rockGroup.position.set(x, y - 0.12 * scale, z);
+        rockGroup.rotation.set(
+          (Math.random() - 0.5) * 0.25,
+          Math.random() * Math.PI * 2,
+          (Math.random() - 0.5) * 0.25
+        );
+
+        const geo = new THREE.IcosahedronGeometry(1.1 * scale, 1);
+        const p = geo.attributes.position;
+        const seedA = Math.random() * 10;
+        const seedB = Math.random() * 10;
+        for (let i = 0; i < p.count; i++) {
+          const vx = p.getX(i);
+          const vy = p.getY(i);
+          const vz = p.getZ(i);
+          const len = Math.hypot(vx, vy, vz) || 1;
+          const nx = vx / len;
+          const ny = vy / len;
+          const nz = vz / len;
+
+          const disp = 0.86
+            + 0.16 * Math.sin(nx * 3.4 + seedA)
+            + 0.14 * Math.cos(nz * 3.1 + seedB)
+            + 0.10 * Math.sin((nx + nz) * 4.5);
+
+          p.setXYZ(
+            i,
+            vx * disp * 1.08,
+            vy * disp * 0.72,
+            vz * disp * 1.08
+          );
+        }
+        geo.computeVertexNormals();
+
+        const mesh = new THREE.Mesh(geo, rockMat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        rockGroup.add(mesh);
+
+        scene.add(rockGroup);
+        placedRocks.push({ x, z, r: rockRadius, scale });
+        if (scale > 0.75) {
+          colliders.push({ x, z, r: 0.98 * scale });
+        }
+        return true;
+      }
+
+      let rockAttempts = 0;
+      while (placedRocks.length < 95 && rockAttempts < 1200) {
+        rockAttempts++;
+        const angle = Math.random() * Math.PI * 2;
+        const radius = 7 + Math.random() * 115;
+        const x = Math.cos(angle) * radius;
+        const z = Math.sin(angle) * radius;
+        createRock(x, z, 0.55 + Math.random() * 1.15);
+      }
+
+      let treeAttempts = 0;
+      while (placedTrees.length < 185 && treeAttempts < 2400) {
+        treeAttempts++;
+        const angle = Math.random() * Math.PI * 2;
+        const radius = 9 + Math.pow(Math.random(), 0.78) * 112;
+        const x = Math.cos(angle) * radius;
+        const z = Math.sin(angle) * radius;
+        if (getRiverDistance(x, z) > 7.5) {
+          createPineTree(x, z, 0.8 + Math.random() * 0.95);
+        }
+      }
+
+      // Instanced Swaying Wild Grass Blades (Strictly above water & clear of rocks)
+      const GRASS_COUNT = 6500;
+      const bladeGeo = new THREE.ConeGeometry(0.065, 0.75, 3);
+      bladeGeo.translate(0, 0.375, 0);
+      const bladeMat = new THREE.MeshStandardMaterial({
+        color: 0x5c843c,
+        roughness: 0.85,
+        flatShading: true
+      });
+      const grassInstanced = new THREE.InstancedMesh(bladeGeo, bladeMat, GRASS_COUNT);
+      const grassData = [];
+      const dummy = new THREE.Object3D();
+      const grassTone = new THREE.Color();
+
+      let placedGrass = 0;
+      let attempts = 0;
+      while (placedGrass < GRASS_COUNT && attempts < GRASS_COUNT * 4) {
+        attempts++;
+        const gx = (Math.random() - 0.5) * 210;
+        const gz = (Math.random() - 0.5) * 210;
+        const gy = getTerrainHeight(gx, gz);
+        if (gy > WATER_LEVEL + 0.55 && gy < 11.5) {
+          let insideRock = false;
+          for (let r = 0; r < placedRocks.length; r++) {
+            const rk = placedRocks[r];
+            const clearRadius = rk.scale * 1.65 + 0.65;
+            if (Math.hypot(gx - rk.x, gz - rk.z) < clearRadius) {
+              insideRock = true;
+              break;
+            }
+          }
+          if (insideRock) continue;
+
+          const s = 0.65 + Math.random() * 0.95;
+          const sy = s * (0.8 + Math.random() * 0.6);
+          const phase = Math.random() * Math.PI * 2;
+
+          dummy.position.set(gx, gy - 0.04, gz);
+          dummy.rotation.set(0, phase, 0);
+          dummy.scale.set(s, sy, s);
+          dummy.updateMatrix();
+          grassInstanced.setMatrixAt(placedGrass, dummy.matrix);
+
+          grassTone.setHSL(0.24 + (Math.random() - 0.5) * 0.04, 0.42, 0.32 + Math.random() * 0.14);
+          grassInstanced.setColorAt(placedGrass, grassTone);
+
+          grassData.push({ x: gx, y: gy - 0.04, z: gz, scale: s, scaleY: sy, phase });
+          placedGrass++;
+        }
+      }
+      grassInstanced.count = placedGrass;
+      scene.add(grassInstanced);
+
+      // =========================================================================
+      // SCAN ALL WATER BODIES & DISTRIBUTE FISH ACROSS EVERY POOL / RIVER ZONE
+      // =========================================================================
+      const riverFishes = [];
+      const fishSplashes = [];
+      const fishColors = [0xe07a5f, 0xf2cc8f, 0x81b29a, 0xd9823b, 0x6ba3be];
+
+      const splashMat = new THREE.MeshStandardMaterial({
+        color: 0xdff5f7,
+        emissive: 0x3b6e78,
+        roughness: 0.25,
+        transparent: true,
+        opacity: 0.85,
+        flatShading: true
+      });
+      const splashDropGeo = new THREE.DodecahedronGeometry(0.055, 0);
+
+      function spawnFishSplashEffect(x, z, distToPlayer) {
+        NatureAudio.playFishSplash(distToPlayer);
+
+        const ringGeo = new THREE.RingGeometry(0.08, 0.16, 14);
+        ringGeo.rotateX(-Math.PI / 2);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0xe6f8fa,
+          transparent: true,
+          opacity: 0.78,
+          side: THREE.DoubleSide
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.position.set(x, WATER_LEVEL + 0.03, z);
+        scene.add(ring);
+
+        const droplets = [];
+        for (let d = 0; d < 6; d++) {
+          const drop = new THREE.Mesh(splashDropGeo, splashMat);
+          const ang = (d / 6) * Math.PI * 2 + Math.random() * 0.5;
+          const spd = 0.7 + Math.random() * 0.8;
+          drop.position.set(x, WATER_LEVEL + 0.05, z);
+          scene.add(drop);
+          droplets.push({
+            mesh: drop,
+            vx: Math.cos(ang) * spd,
+            vy: 2.2 + Math.random() * 1.3,
+            vz: Math.sin(ang) * spd
+          });
+        }
+
+        fishSplashes.push({
+          ring,
+          ringMat,
+          droplets,
+          age: 0,
+          maxAge: 0.68
+        });
+      }
+
+      const waterSpots = [];
+      for (let gx = -114; gx <= 114; gx += 6) {
+        for (let gz = -114; gz <= 114; gz += 6) {
+          const h = getTerrainHeight(gx, gz);
+          if (h < WATER_LEVEL - 0.38) {
+            waterSpots.push({ x: gx, z: gz, bedY: h });
+          }
+        }
+      }
+
+      const selectedFishHomes = [];
+      const sectorSize = 36;
+      const sectorMap = new Map();
+      for (let i = 0; i < waterSpots.length; i++) {
+        const ws = waterSpots[i];
+        const sx = Math.floor((ws.x + 120) / sectorSize);
+        const sz = Math.floor((ws.z + 120) / sectorSize);
+        const key = `${sx}_${sz}`;
+        if (!sectorMap.has(key)) sectorMap.set(key, []);
+        sectorMap.get(key).push(ws);
+      }
+
+      sectorMap.forEach((spots) => {
+        for (let i = spots.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = spots[i];
+          spots[i] = spots[j];
+          spots[j] = tmp;
+        }
+        let addedInSector = 0;
+        for (let i = 0; i < spots.length && addedInSector < 2; i++) {
+          const candidate = spots[i];
+          let farEnough = true;
+          for (let k = 0; k < selectedFishHomes.length; k++) {
+            if (Math.hypot(candidate.x - selectedFishHomes[k].x, candidate.z - selectedFishHomes[k].z) < 12.0) {
+              farEnough = false;
+              break;
+            }
+          }
+          if (farEnough) {
+            selectedFishHomes.push(candidate);
+            addedInSector++;
+          }
+        }
+      });
+
+      for (let i = 0; i < selectedFishHomes.length; i++) {
+        const home = selectedFishHomes[i];
+
+        // Calculate safe maximum radius where terrain stays submerged
+        let safeRadius = 2.6;
+        for (let r = 0.6; r <= 3.2; r += 0.4) {
+          let allSubmerged = true;
+          for (let a = 0; a < 12; a++) {
+            const ang = (a / 12) * Math.PI * 2;
+            if (getTerrainHeight(home.x + Math.cos(ang) * r, home.z + Math.sin(ang) * r) > WATER_LEVEL - 0.35) {
+              allSubmerged = false;
+              break;
+            }
+          }
+          if (allSubmerged) {
+            safeRadius = r;
+          } else {
+            break;
+          }
+        }
+
+        const fishGroup = new THREE.Group();
+        const fishMat = new THREE.MeshStandardMaterial({
+          color: fishColors[i % fishColors.length],
+          roughness: 0.45,
+          metalness: 0.15,
+          flatShading: true
+        });
+
+        const fishScale = (1.95 + Math.random() * 0.3) * 2.0;
+        const bodyMesh = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.22, 6), fishMat);
+        bodyMesh.rotation.x = Math.PI / 2;
+        fishGroup.add(bodyMesh);
+
+        const tailPivot = new THREE.Group();
+        tailPivot.position.set(0, 0, -0.105);
+        const tailFin = new THREE.Mesh(new THREE.ConeGeometry(0.046, 0.11, 3), fishMat);
+        tailFin.rotation.x = -Math.PI / 2;
+        tailFin.position.set(0, 0, -0.052);
+        tailPivot.add(tailFin);
+        fishGroup.add(tailPivot);
+
+        fishGroup.scale.setScalar(fishScale);
+
+        const swimY = Math.min(WATER_LEVEL - 0.24, Math.max(home.bedY + 0.22, WATER_LEVEL - 0.35 - Math.random() * 0.35));
+        fishGroup.position.set(home.x, swimY, home.z);
+        scene.add(fishGroup);
+
+        riverFishes.push({
+          group: fishGroup,
+          tailPivot,
+          homeX: home.x,
+          homeZ: home.z,
+          swimRadius: Math.max(0.8, safeRadius * (0.75 + Math.random() * 0.25)),
+          orbitAngle: Math.random() * Math.PI * 2,
+          orbitSpeed: (0.28 + Math.random() * 0.25) * (i % 2 === 0 ? 1 : -1),
+          depthOffset: 0.32 + Math.random() * 0.4,
+          wigglePhase: Math.random() * Math.PI * 2,
+          leapTimer: 12.0 + Math.random() * 48.0,
+          isLeaping: false,
+          leapVy: 0,
+          leapY: swimY,
+          wasAboveWater: false
+        });
+      }
+
+      // =========================================================================
+      // ANCIENT NATURE LANDMARKS
+      // =========================================================================
+      const landmarks = [];
+      const blossomColors = [0xf4a261, 0xe76f51, 0xf6bd60, 0xf28482, 0x90be6d, 0xf9c74f];
+
+      resolvedLandmarks.forEach((pt, idx) => {
+        const lx = pt.x;
+        const lz = pt.z;
+        const ly = getTerrainHeight(lx, lz);
+        const inWater = ly < WATER_LEVEL - 0.05;
+
+        const group = new THREE.Group();
+        group.position.set(lx, ly, lz);
+
+        const stoneCount = 5;
+        for (let s = 0; s < stoneCount; s++) {
+          const a = (s / stoneCount) * Math.PI * 2;
+          const dist = 3.2;
+          const sx = Math.cos(a) * dist;
+          const sz = Math.sin(a) * dist;
+          const sy = getTerrainHeight(lx + sx, lz + sz) - ly;
+
+          const h = 1.6 + (s % 3) * 0.65;
+          const pillar = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.28, 0.45, h, 5),
+            rockMat
+          );
+          pillar.position.set(sx, sy + h * 0.45, sz);
+          pillar.rotation.set((Math.random() - 0.5) * 0.16, a, (Math.random() - 0.5) * 0.16);
+          pillar.castShadow = true;
+          pillar.receiveShadow = true;
+          group.add(pillar);
+        }
+
+        const ancientTrunk = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.32, 0.68, 4.2, 7),
+          trunkMat
+        );
+        ancientTrunk.position.y = 2.0;
+        ancientTrunk.castShadow = true;
+        group.add(ancientTrunk);
+
+        const canopyGroup = new THREE.Group();
+        canopyGroup.position.y = 4.1;
+        group.add(canopyGroup);
+
+        const blossomColor = blossomColors[idx % blossomColors.length];
+        const foliageMat = new THREE.MeshStandardMaterial({
+          color: blossomColor,
+          roughness: 0.78,
+          flatShading: true
+        });
+
+        const puffs = [];
+        for (let b = 0; b < 7; b++) {
+          const ba = (b / 7) * Math.PI * 2;
+          const br = b === 0 ? 0 : 1.55;
+          const puff = new THREE.Mesh(
+            new THREE.DodecahedronGeometry(b === 0 ? 1.85 : 1.35, 1),
+            foliageMat
+          );
+          puff.position.set(Math.cos(ba) * br, (b === 0 ? 0.9 : 0.25) + (b % 2) * 0.35, Math.sin(ba) * br);
+          puff.scale.setScalar(0.001);
+          puff.castShadow = true;
+          canopyGroup.add(puff);
+          puffs.push(puff);
+        }
+
+        const flowers = [];
+        const flowerMat = new THREE.MeshStandardMaterial({
+          color: blossomColor,
+          roughness: 0.6,
+          flatShading: true
+        });
+        for (let f = 0; f < 22; f++) {
+          const fa = Math.random() * Math.PI * 2;
+          const fr = 1.2 + Math.random() * 5.2;
+          const fx = Math.cos(fa) * fr;
+          const fz = Math.sin(fa) * fr;
+          const fy = getTerrainHeight(lx + fx, lz + fz) - ly;
+
+          const flower = new THREE.Mesh(
+            new THREE.DodecahedronGeometry(0.22 + Math.random() * 0.14, 0),
+            flowerMat
+          );
+          flower.position.set(fx, fy + 0.18, fz);
+          flower.scale.setScalar(0.001);
+          group.add(flower);
+          flowers.push(flower);
+        }
+
+        scene.add(group);
+        colliders.push({ x: lx, z: lz, r: 0.72 });
+
+        landmarks.push({
+          index: idx,
+          x: lx,
+          y: ly,
+          z: lz,
+          inWater,
+          awakened: false,
+          progress: 0,
+          puffs,
+          flowers,
+          color: blossomColor
+        });
+      });
+
+      // =========================================================================
+      // ARTICULATED WILD RED FOX (Player Character)
+      // =========================================================================
+      function createFox() {
+        const root = new THREE.Group();
+
+        const furOrange = new THREE.MeshStandardMaterial({ color: 0xc85524, roughness: 0.78, flatShading: true });
+        const furCream = new THREE.MeshStandardMaterial({ color: 0xf2e4cf, roughness: 0.82, flatShading: true });
+        const furDark = new THREE.MeshStandardMaterial({ color: 0x261d1a, roughness: 0.85, flatShading: true });
+
+        const bodyGroup = new THREE.Group();
+        bodyGroup.position.y = 0.68;
+        root.add(bodyGroup);
+
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.48, 1.15), furOrange);
+        torso.castShadow = true;
+        bodyGroup.add(torso);
+
+        const chest = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.44, 0.42), furCream);
+        chest.position.set(0, -0.04, 0.44);
+        bodyGroup.add(chest);
+
+        const neck = new THREE.Group();
+        neck.position.set(0, 0.18, 0.52);
+        bodyGroup.add(neck);
+
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.40, 0.48), furOrange);
+        head.position.set(0, 0.18, 0.16);
+        head.castShadow = true;
+        neck.add(head);
+
+        const snout = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.42, 5), furCream);
+        snout.rotation.x = Math.PI / 2;
+        snout.position.set(0, 0.11, 0.48);
+        neck.add(snout);
+
+        const nose = new THREE.Mesh(new THREE.SphereGeometry(0.055, 6, 6), furDark);
+        nose.position.set(0, 0.12, 0.68);
+        neck.add(nose);
+
+        [-1, 1].forEach((side) => {
+          const ear = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 4), furOrange);
+          ear.position.set(side * 0.15, 0.46, 0.1);
+          ear.rotation.z = -side * 0.14;
+          neck.add(ear);
+
+          const earTip = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.13, 4), furDark);
+          earTip.position.set(side * 0.17, 0.55, 0.1);
+          earTip.rotation.z = -side * 0.14;
+          neck.add(earTip);
+        });
+
+        const tailPivot = new THREE.Group();
+        tailPivot.position.set(0, 0.04, -0.50);
+        bodyGroup.add(tailPivot);
+
+        const tailAxis = new THREE.Group();
+        tailAxis.rotation.x = -Math.PI * 0.64;
+        tailPivot.add(tailAxis);
+
+        const tailMain = new THREE.Mesh(new THREE.ConeGeometry(0.23, 0.96, 6), furOrange);
+        tailMain.position.set(0, 0.40, 0);
+        tailMain.castShadow = true;
+        tailAxis.add(tailMain);
+
+        const tailTip = new THREE.Mesh(new THREE.ConeGeometry(0.228, 0.36, 6), furCream);
+        tailTip.rotation.x = Math.PI;
+        tailTip.position.set(0, 1.05, 0);
+        tailTip.castShadow = true;
+        tailAxis.add(tailTip);
+
+        const legOffsets = [
+          { x: -0.18, z: 0.38 },
+          { x: 0.18, z: 0.38 },
+          { x: -0.18, z: -0.42 },
+          { x: 0.18, z: -0.42 }
+        ];
+        const legs = legOffsets.map((off) => {
+          const hip = new THREE.Group();
+          hip.position.set(off.x, -0.14, off.z);
+          bodyGroup.add(hip);
+
+          const upper = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.34, 0.15), furOrange);
+          upper.position.y = -0.15;
+          upper.castShadow = true;
+          hip.add(upper);
+
+          const paw = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.28, 0.13), furDark);
+          paw.position.y = -0.42;
+          paw.castShadow = true;
+          hip.add(paw);
+
+          return hip;
+        });
+
+        scene.add(root);
+        return { root, bodyGroup, neck, tailPivot, legs };
+      }
+
+      const fox = createFox();
+      const startGroundY = getTerrainHeight(0, 0);
+      const player = {
+        x: 0,
+        y: startGroundY,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        yaw: Math.PI,
+        speed: 0,
+        grounded: true,
+        isJumping: false,
+        inWater: startGroundY < WATER_LEVEL - 0.08,
+        gaitPhase: 0,
+        lastStepCycle: 0
+      };
+
+      // =========================================================================
+      // AMBIENT WILDLIFE & CROCODILES
+      // =========================================================================
+      const birds = [];
+      const birdMat = new THREE.MeshStandardMaterial({ color: 0xf7ede2, roughness: 0.7, side: THREE.DoubleSide });
+
+      function spawnBirdFlock(cx, cy, cz, count) {
+        for (let i = 0; i < count; i++) {
+          const birdGroup = new THREE.Group();
+          const wingGeo = new THREE.PlaneGeometry(0.38, 0.16);
+          const leftWing = new THREE.Mesh(wingGeo, birdMat);
+          leftWing.position.x = -0.19;
+          const rightWing = new THREE.Mesh(wingGeo, birdMat);
+          rightWing.position.x = 0.19;
+          birdGroup.add(leftWing, rightWing);
+
+          const angle = Math.random() * Math.PI * 2;
+          const radius = 3 + Math.random() * 8;
+          birdGroup.position.set(cx + Math.cos(angle) * radius, cy + 1 + Math.random() * 3, cz + Math.sin(angle) * radius);
+          scene.add(birdGroup);
+
+          birds.push({
+            group: birdGroup,
+            leftWing,
+            rightWing,
+            cx,
+            cy: cy + 8 + Math.random() * 7,
+            cz,
+            angle,
+            radius: 6 + Math.random() * 10,
+            speed: 0.55 + Math.random() * 0.35,
+            flapPhase: Math.random() * Math.PI * 2
+          });
+        }
+      }
+
+      spawnBirdFlock(0, 14, -20, 6);
+
+      const deers = [];
+      const deerFur = new THREE.MeshStandardMaterial({ color: 0x8d6346, roughness: 0.85, flatShading: true });
+      const antlerMat = new THREE.MeshStandardMaterial({ color: 0xe6dcc8, roughness: 0.7, flatShading: true });
+
+      const crocodiles = [];
+      const crocSkin = new THREE.MeshStandardMaterial({ color: 0x2f482a, roughness: 0.82, flatShading: true });
+      const crocBelly = new THREE.MeshStandardMaterial({ color: 0x737c54, roughness: 0.85, flatShading: true });
+      const crocEyeMat = new THREE.MeshStandardMaterial({ color: 0xe9c46a, roughness: 0.4, flatShading: true });
+
+      const giantBlueFishes = [];
+      const giantBlueMat = new THREE.MeshStandardMaterial({
+        color: 0x2563eb,
+        emissive: 0x0b2559,
+        roughness: 0.35,
+        metalness: 0.2,
+        flatShading: true
+      });
+      const giantFinMat = new THREE.MeshStandardMaterial({
+        color: 0x60a5fa,
+        roughness: 0.45,
+        flatShading: true
+      });
+
+      function spawnGiantBlueFish(cx, cz) {
+        const root = new THREE.Group();
+
+        // Fox-sized giant blue fish (~1.55 length), oriented so +Z is forward head
+        const body = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.15, 7), giantBlueMat);
+        body.rotation.x = -Math.PI / 2;
+        body.position.z = -0.15;
+        body.castShadow = true;
+        root.add(body);
+
+        const headCone = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.45, 7), giantBlueMat);
+        headCone.rotation.x = Math.PI / 2;
+        headCone.position.z = 0.65;
+        headCone.castShadow = true;
+        root.add(headCone);
+
+        [-1, 1].forEach((side) => {
+          const eye = new THREE.Mesh(new THREE.SphereGeometry(0.055, 6, 6), crocEyeMat);
+          eye.position.set(side * 0.21, 0.08, 0.56);
+          root.add(eye);
+        });
+
+        const dorsalFin = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.42, 4), giantFinMat);
+        dorsalFin.position.set(0, 0.34, 0.05);
+        dorsalFin.rotation.x = -0.35;
+        root.add(dorsalFin);
+
+        [-1, 1].forEach((side) => {
+          const sideFin = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.38, 4), giantFinMat);
+          sideFin.position.set(side * 0.32, -0.08, 0.22);
+          sideFin.rotation.z = side * 1.15;
+          sideFin.rotation.x = -0.4;
+          root.add(sideFin);
+        });
+
+        const tailPivot = new THREE.Group();
+        tailPivot.position.set(0, 0, -0.72);
+        const tailFin = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.56, 4), giantFinMat);
+        tailFin.rotation.x = -Math.PI / 2;
+        tailFin.position.set(0, 0, -0.26);
+        tailPivot.add(tailFin);
+        root.add(tailPivot);
+
+        let spawnX = cx + 2.4;
+        let spawnZ = cz + 2.4;
+        for (let a = 0; a < 16; a++) {
+          const ang = (a / 16) * Math.PI * 2;
+          const tx = cx + Math.cos(ang) * 3.0;
+          const tz = cz + Math.sin(ang) * 3.0;
+          if (getTerrainHeight(tx, tz) < WATER_LEVEL - 0.35) {
+            spawnX = tx;
+            spawnZ = tz;
+            break;
+          }
+        }
+
+        const bedY = getTerrainHeight(spawnX, spawnZ);
+        const swimY = Math.min(WATER_LEVEL - 0.34, Math.max(bedY + 0.3, WATER_LEVEL - 0.55));
+        const startYaw = Math.random() * Math.PI * 2;
+        root.position.set(spawnX, swimY, spawnZ);
+        root.rotation.y = startYaw;
+        scene.add(root);
+
+        NatureAudio.playWaterSplash(true);
+        spawnFishSplashEffect(spawnX, spawnZ, Math.hypot(spawnX - player.x, spawnZ - player.z));
+
+        giantBlueFishes.push({
+          group: root,
+          tailPivot,
+          homeX: cx,
+          homeZ: cz,
+          x: spawnX,
+          z: spawnZ,
+          yaw: startYaw,
+          wanderAngle: startYaw,
+          wigglePhase: Math.random() * Math.PI * 2,
+          timer: 1.5 + Math.random() * 2.5
+        });
+      }
+
+      const otters = [];
+      const otterFur = new THREE.MeshStandardMaterial({ color: 0x5c3d2e, roughness: 0.8, flatShading: true });
+      const otterBelly = new THREE.MeshStandardMaterial({ color: 0xb89b7e, roughness: 0.85, flatShading: true });
+      const otterNoseMat = new THREE.MeshStandardMaterial({ color: 0x1e1815, roughness: 0.7, flatShading: true });
+
+      function spawnWildOtter(cx, cz) {
+        const root = new THREE.Group();
+
+        // Sleek semi-aquatic otter body
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.24, 0.78), otterFur);
+        torso.position.y = 0.22;
+        torso.castShadow = true;
+        root.add(torso);
+
+        const belly = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.10, 0.72), otterBelly);
+        belly.position.y = 0.13;
+        root.add(belly);
+
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.22, 0.28), otterFur);
+        head.position.set(0, 0.28, 0.46);
+        head.castShadow = true;
+        root.add(head);
+
+        const muzzle = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.12), otterBelly);
+        muzzle.position.set(0, 0.24, 0.62);
+        root.add(muzzle);
+
+        const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035, 5, 5), otterNoseMat);
+        nose.position.set(0, 0.27, 0.68);
+        root.add(nose);
+
+        [-1, 1].forEach((side) => {
+          const ear = new THREE.Mesh(new THREE.SphereGeometry(0.045, 5, 5), otterFur);
+          ear.position.set(side * 0.13, 0.37, 0.42);
+          root.add(ear);
+        });
+
+        const tailPivot = new THREE.Group();
+        tailPivot.position.set(0, 0.20, -0.38);
+        const tail = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.56, 6), otterFur);
+        tail.rotation.x = -Math.PI * 0.54;
+        tail.position.set(0, -0.02, -0.26);
+        tail.castShadow = true;
+        tailPivot.add(tail);
+        root.add(tailPivot);
+
+        const legCoords = [
+          { x: -0.15, z: 0.26 },
+          { x: 0.15, z: 0.26 },
+          { x: -0.15, z: -0.26 },
+          { x: 0.15, z: -0.26 }
+        ];
+        const legs = legCoords.map((lc) => {
+          const hip = new THREE.Group();
+          hip.position.set(lc.x, 0.16, lc.z);
+          const paw = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.18, 0.10), otterFur);
+          paw.position.y = -0.08;
+          paw.castShadow = true;
+          hip.add(paw);
+          root.add(hip);
+          return hip;
+        });
+
+        let spawnX = cx + 2.5;
+        let spawnZ = cz + 2.5;
+        for (let a = 0; a < 16; a++) {
+          const ang = (a / 16) * Math.PI * 2;
+          const tx = cx + Math.cos(ang) * 3.2;
+          const tz = cz + Math.sin(ang) * 3.2;
+          const th = getTerrainHeight(tx, tz);
+          if (th < WATER_LEVEL + 0.65 && th > WATER_LEVEL - 1.1) {
+            spawnX = tx;
+            spawnZ = tz;
+            break;
+          }
+        }
+
+        const startGround = getTerrainHeight(spawnX, spawnZ);
+        const startY = startGround < WATER_LEVEL - 0.12 ? WATER_LEVEL - 0.16 : startGround;
+        const startYaw = Math.random() * Math.PI * 2;
+        root.position.set(spawnX, startY, spawnZ);
+        root.rotation.y = startYaw;
+        scene.add(root);
+
+        NatureAudio.playWaterSplash(true);
+        spawnFishSplashEffect(spawnX, spawnZ, Math.hypot(spawnX - player.x, spawnZ - player.z));
+
+        otters.push({
+          group: root,
+          tailPivot,
+          legs,
+          homeX: cx,
+          homeZ: cz,
+          x: spawnX,
+          z: spawnZ,
+          yaw: startYaw,
+          wanderAngle: startYaw,
+          gaitPhase: Math.random() * Math.PI * 2,
+          timer: 1.8 + Math.random() * 2.5
+        });
+      }
+
+      const squirrels = [];
+      const squirrelFur = new THREE.MeshStandardMaterial({ color: 0x9c5227, roughness: 0.82, flatShading: true });
+      const squirrelBelly = new THREE.MeshStandardMaterial({ color: 0xe8d5be, roughness: 0.85, flatShading: true });
+
+      function spawnWildSquirrel(x, z, homeX, homeZ) {
+        const root = new THREE.Group();
+
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.22, 0.42), squirrelFur);
+        body.position.y = 0.22;
+        body.castShadow = true;
+        root.add(body);
+
+        const belly = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.12, 0.34), squirrelBelly);
+        belly.position.y = 0.15;
+        root.add(belly);
+
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.19, 0.22), squirrelFur);
+        head.position.set(0, 0.32, 0.24);
+        head.castShadow = true;
+        root.add(head);
+
+        [-1, 1].forEach((side) => {
+          const ear = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.10, 4), squirrelFur);
+          ear.position.set(side * 0.07, 0.44, 0.21);
+          root.add(ear);
+        });
+
+        // Fluffy curved squirrel tail
+        const tailPivot = new THREE.Group();
+        tailPivot.position.set(0, 0.24, -0.20);
+        const tailLower = new THREE.Mesh(new THREE.DodecahedronGeometry(0.15, 0), squirrelFur);
+        tailLower.position.set(0, 0.12, -0.08);
+        tailLower.castShadow = true;
+        tailPivot.add(tailLower);
+
+        const tailUpper = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), squirrelFur);
+        tailUpper.position.set(0, 0.30, -0.02);
+        tailUpper.castShadow = true;
+        tailPivot.add(tailUpper);
+        root.add(tailPivot);
+
+        const legCoords = [
+          { x: -0.10, z: 0.14 },
+          { x: 0.10, z: 0.14 },
+          { x: -0.10, z: -0.14 },
+          { x: 0.10, z: -0.14 }
+        ];
+        const legs = legCoords.map((lc) => {
+          const hip = new THREE.Group();
+          hip.position.set(lc.x, 0.14, lc.z);
+          const paw = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.14, 0.08), squirrelFur);
+          paw.position.y = -0.06;
+          hip.add(paw);
+          root.add(hip);
+          return hip;
+        });
+
+        const y = getTerrainHeight(x, z);
+        root.position.set(x, y, z);
+        scene.add(root);
+
+        squirrels.push({
+          group: root,
+          tailPivot,
+          legs,
+          homeX: homeX !== undefined ? homeX : x,
+          homeZ: homeZ !== undefined ? homeZ : z,
+          x,
+          z,
+          yaw: Math.random() * Math.PI * 2,
+          hopPhase: Math.random() * Math.PI * 2,
+          timer: 1.2 + Math.random() * 2.4,
+          moving: true
+        });
+      }
+
+      function resolveColliderPush(posObj, radius) {
+        let collided = false;
+        for (let i = 0; i < colliders.length; i++) {
+          const c = colliders[i];
+          const dx = posObj.x - c.x;
+          const dz = posObj.z - c.z;
+          const dist = Math.hypot(dx, dz);
+          const minDist = c.r + radius;
+          if (dist < minDist && dist > 0.0001) {
+            const push = minDist - dist;
+            posObj.x += (dx / dist) * push;
+            posObj.z += (dz / dist) * push;
+            collided = true;
+          }
+        }
+        return collided;
+      }
+
+      function spawnWildDeer(x, z, homeX, homeZ) {
+        const g = new THREE.Group();
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.68, 1.45), deerFur);
+        body.position.y = 1.15;
+        body.castShadow = true;
+        g.add(body);
+
+        const neck = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.75, 0.36), deerFur);
+        neck.position.set(0, 1.65, 0.58);
+        neck.rotation.x = 0.25;
+        g.add(neck);
+
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.32, 0.52), deerFur);
+        head.position.set(0, 2.02, 0.75);
+        g.add(head);
+
+        [-1, 1].forEach((s) => {
+          const antler = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.05, 0.55, 4), antlerMat);
+          antler.position.set(s * 0.14, 2.35, 0.68);
+          antler.rotation.z = -s * 0.35;
+          g.add(antler);
+
+          [-0.48, 0.48].forEach((lz) => {
+            const leg = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.92, 0.14), deerFur);
+            leg.position.set(s * 0.22, 0.46, lz);
+            leg.castShadow = true;
+            g.add(leg);
+          });
+        });
+
+        const y = getTerrainHeight(x, z);
+        g.position.set(x, y, z);
+        scene.add(g);
+        deers.push({
+          group: g,
+          homeX: homeX !== undefined ? homeX : x,
+          homeZ: homeZ !== undefined ? homeZ : z,
+          x,
+          z,
+          yaw: Math.random() * Math.PI * 2,
+          timer: Math.random() * 4,
+          moving: true
+        });
+      }
+
+      function spawnLandLandmarkAnimal(lx, lz, index) {
+        let sx = lx + 4.8;
+        let sz = lz + 4.2;
+        for (let a = 0; a < 16; a++) {
+          const ang = (a / 16) * Math.PI * 2 + 0.4;
+          const tx = lx + Math.cos(ang) * 5.2;
+          const tz = lz + Math.sin(ang) * 5.2;
+          if (getTerrainHeight(tx, tz) > WATER_LEVEL + 0.3) {
+            sx = tx;
+            sz = tz;
+            break;
+          }
+        }
+        if (index % 2 === 0) {
+          spawnWildDeer(sx, sz, lx, lz);
+        } else {
+          spawnWildSquirrel(sx, sz, lx, lz);
+        }
+      }
+
+      const MOTE_COUNT = 420;
+      const moteGeo = new THREE.BufferGeometry();
+      const motePos = new Float32Array(MOTE_COUNT * 3);
+      const moteSeed = new Float32Array(MOTE_COUNT);
+      for (let i = 0; i < MOTE_COUNT; i++) {
+        motePos[i * 3] = (Math.random() - 0.5) * 90;
+        motePos[i * 3 + 1] = 1 + Math.random() * 14;
+        motePos[i * 3 + 2] = (Math.random() - 0.5) * 90;
+        moteSeed[i] = Math.random() * Math.PI * 2;
+      }
+      moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+      const moteMat = new THREE.PointsMaterial({
+        color: 0xffe89e,
+        size: 0.24,
+        transparent: true,
+        opacity: 0.75
+      });
+      const motes = new THREE.Points(moteGeo, moteMat);
+      scene.add(motes);
+
+      // =========================================================================
+      // KEYBOARD & POINTER LOCK CONTROLS (ESC TO UNLOCK)
+      // =========================================================================
+      const keys = Object.create(null);
+      const BLOCKED_KEYS = new Set([
+        'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+        'KeyW', 'KeyA', 'KeyS', 'KeyD', 'Tab'
+      ]);
+
+      let camYaw = 0;
+      let camPitch = 0.32;
+      let isPointerLocked = false;
+
+      function clearInputs() {
+        for (const k in keys) {
+          keys[k] = false;
+        }
+      }
+
+      function triggerJump() {
+        NatureAudio.unlock();
+        if (player.grounded) {
+          player.vy = 9.6;
+          player.grounded = false;
+          player.isJumping = true;
+          NatureAudio.playLeap();
+        }
+      }
+
+      window.addEventListener('contextmenu', (e) => e.preventDefault());
+      window.addEventListener('dragstart', (e) => e.preventDefault());
+      window.addEventListener('selectstart', (e) => e.preventDefault());
+      window.addEventListener('mousedown', (e) => {
+        if (e.button === 1 || e.button === 2) {
+          e.preventDefault();
+        }
+      }, { passive: false });
+
+      window.addEventListener('blur', clearInputs);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) clearInputs();
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (BLOCKED_KEYS.has(e.code)) {
+          e.preventDefault();
+        }
+        NatureAudio.unlock();
+        keys[e.code] = true;
+
+        if (e.code === 'Space' && !e.repeat) {
+          triggerJump();
+        }
+      }, { passive: false });
+
+      window.addEventListener('keyup', (e) => {
+        if (BLOCKED_KEYS.has(e.code)) {
+          e.preventDefault();
+        }
+        keys[e.code] = false;
+      }, { passive: false });
+
+      const canvas = renderer.domElement;
+
+      canvas.addEventListener('click', () => {
+        NatureAudio.unlock();
+        if (document.pointerLockElement !== canvas) {
+          try {
+            const promise = canvas.requestPointerLock();
+            if (promise && typeof promise.catch === 'function') {
+              promise.catch(() => {});
+            }
+          } catch (err) {}
+        }
+      });
+
+      document.addEventListener('pointerlockchange', () => {
+        isPointerLocked = document.pointerLockElement === canvas;
+        canvas.style.cursor = isPointerLocked ? 'none' : 'pointer';
+      });
+
+      document.addEventListener('mousemove', (e) => {
+        if (!isPointerLocked) return;
+        const dx = e.movementX || 0;
+        const dy = e.movementY || 0;
+        camYaw -= dx * 0.0032;
+        camPitch = Math.max(0.08, Math.min(0.95, camPitch + dy * 0.0028));
+      });
+
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+
+      // =========================================================================
+      // MAIN SIMULATION & ANIMATION LOOP
+      // =========================================================================
+      const clock = new THREE.Clock();
+      let awakenedCount = 0;
+
+      const dawnSky = new THREE.Color(0x6d8a84);
+      const daySky = new THREE.Color(0x7ab4c7);
+      const goldenSky = new THREE.Color(0xd99b66);
+      const currentSky = new THREE.Color();
+
+      const dawnSun = new THREE.Color(0xffe2b0);
+      const goldenSun = new THREE.Color(0xffb563);
+      const currentSun = new THREE.Color();
+
+      function animate() {
+        requestAnimationFrame(animate);
+
+        const dt = Math.min(clock.getDelta(), 0.05);
+        const elapsed = clock.getElapsedTime();
+
+        // 1. Movement intent
+        let moveForward = 0;
+        let moveRight = 0;
+        if (keys['KeyW'] || keys['ArrowUp']) moveForward += 1;
+        if (keys['KeyS'] || keys['ArrowDown']) moveForward -= 1;
+        if (keys['KeyD'] || keys['ArrowRight']) moveRight += 1;
+        if (keys['KeyA'] || keys['ArrowLeft']) moveRight -= 1;
+
+        let desiredDirX = 0;
+        let desiredDirZ = 0;
+        let hasInput = false;
+
+        if (moveForward !== 0 || moveRight !== 0) {
+          const sinY = Math.sin(camYaw);
+          const cosY = Math.cos(camYaw);
+          desiredDirX = -sinY * moveForward + cosY * moveRight;
+          desiredDirZ = -cosY * moveForward - sinY * moveRight;
+          const len = Math.hypot(desiredDirX, desiredDirZ);
+          if (len > 0.001) {
+            hasInput = true;
+            desiredDirX /= len;
+            desiredDirZ /= len;
+          }
+        }
+
+        // 2. Smooth horizontal acceleration & steering
+        const maxSpeed = 12.2;
+        const accel = player.grounded ? 34.0 : 14.0;
+        const friction = player.grounded ? 10.5 : 1.8;
+
+        if (hasInput) {
+          player.vx += desiredDirX * accel * dt;
+          player.vz += desiredDirZ * accel * dt;
+
+          const targetYaw = Math.atan2(desiredDirX, desiredDirZ);
+          let diff = targetYaw - player.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          player.yaw += diff * Math.min(1, dt * 11);
+
+          if (!isPointerLocked) {
+            const desiredCamYaw = player.yaw + Math.PI;
+            let camDiff = desiredCamYaw - camYaw;
+            while (camDiff > Math.PI) camDiff -= Math.PI * 2;
+            while (camDiff < -Math.PI) camDiff += Math.PI * 2;
+            camYaw += camDiff * Math.min(1, dt * 1.4);
+          }
+        } else {
+          player.vx -= player.vx * Math.min(1, friction * dt);
+          player.vz -= player.vz * Math.min(1, friction * dt);
+          if (Math.hypot(player.vx, player.vz) < 0.05) {
+            player.vx = 0;
+            player.vz = 0;
+          }
+        }
+
+        const horizSpeed = Math.hypot(player.vx, player.vz);
+        if (horizSpeed > maxSpeed) {
+          player.vx = (player.vx / horizSpeed) * maxSpeed;
+          player.vz = (player.vz / horizSpeed) * maxSpeed;
+        }
+        player.speed = Math.hypot(player.vx, player.vz);
+
+        player.x += player.vx * dt;
+        player.z += player.vz * dt;
+
+        const bound = 122;
+        player.x = Math.max(-bound, Math.min(bound, player.x));
+        player.z = Math.max(-bound, Math.min(bound, player.z));
+
+        for (let i = 0; i < colliders.length; i++) {
+          const c = colliders[i];
+          const dx = player.x - c.x;
+          const dz = player.z - c.z;
+          const dist = Math.hypot(dx, dz);
+          const minDist = c.r + 0.45;
+          if (dist < minDist && dist > 0.0001) {
+            const push = minDist - dist;
+            player.x += (dx / dist) * push;
+            player.z += (dz / dist) * push;
+          }
+        }
+
+        // 3. Vertical gravity & slope-aware terrain heightmap grounding
+        const groundY = getTerrainHeight(player.x, player.z);
+        const slopeSnapThreshold = Math.max(0.45, player.speed * dt * 2.2);
+
+        if (!player.isJumping && player.grounded && player.y >= groundY && (player.y - groundY) <= slopeSnapThreshold) {
+          player.y = groundY;
+          player.vy = 0;
+          player.grounded = true;
+        } else {
+          player.vy -= 24.5 * dt;
+          player.y += player.vy * dt;
+
+          if (player.y <= groundY) {
+            player.y = groundY;
+            player.vy = 0;
+            player.grounded = true;
+            player.isJumping = false;
+          } else {
+            player.grounded = false;
+          }
+        }
+
+        // Water enter / exit splash detection
+        const currentlyInWater = player.y < WATER_LEVEL - 0.08;
+        if (currentlyInWater !== player.inWater) {
+          player.inWater = currentlyInWater;
+          NatureAudio.playWaterSplash(currentlyInWater);
+        }
+
+        // 4. Articulated Fox Gallop / Leap Animation
+        fox.root.position.set(player.x, player.y, player.z);
+        fox.root.rotation.y = player.yaw;
+
+        const aheadY = getTerrainHeight(
+          player.x + Math.sin(player.yaw) * 0.8,
+          player.z + Math.cos(player.yaw) * 0.8
+        );
+        const slopePitch = player.grounded
+          ? -Math.atan2(aheadY - groundY, 0.8) * 0.65
+          : -Math.max(-0.5, Math.min(0.5, player.vy * 0.045));
+        fox.bodyGroup.rotation.x += (slopePitch - fox.bodyGroup.rotation.x) * Math.min(1, dt * 12);
+
+        const speedRatio = player.speed / maxSpeed;
+        const animLerp = Math.min(1, dt * 16);
+
+        let targetLegs = [0, 0, 0, 0];
+        let targetBodyY = 0.68;
+        let targetTailX = 0;
+        let targetTailY = 0;
+        let targetNeckY = 0;
+
+        if (!player.grounded) {
+          targetLegs = [-0.65, -0.55, 0.72, 0.65];
+          targetTailX = -0.15;
+        } else if (speedRatio > 0.06) {
+          player.gaitPhase += dt * (7 + speedRatio * 13);
+          const stride = Math.sin(player.gaitPhase) * (0.35 + speedRatio * 0.55);
+          const opposite = Math.sin(player.gaitPhase + Math.PI * 0.85) * (0.35 + speedRatio * 0.55);
+
+          targetLegs = [stride, stride * 0.9, opposite, opposite * 0.9];
+          targetBodyY = 0.68 + Math.abs(Math.sin(player.gaitPhase)) * 0.11 * speedRatio;
+          targetTailX = 0.15 + Math.sin(player.gaitPhase * 2) * 0.12;
+          targetTailY = Math.cos(player.gaitPhase) * 0.18;
+
+          const cycle = Math.floor(player.gaitPhase / Math.PI);
+          if (cycle !== player.lastStepCycle) {
+            player.lastStepCycle = cycle;
+            NatureAudio.playFootstep(player.y < WATER_LEVEL + 0.15);
+          }
+        } else {
+          targetBodyY = 0.68 + Math.sin(elapsed * 2.4) * 0.025;
+          targetTailY = Math.sin(elapsed * 1.8) * 0.22;
+          targetNeckY = Math.sin(elapsed * 0.9) * 0.14;
+        }
+
+        for (let i = 0; i < 4; i++) {
+          fox.legs[i].rotation.x += (targetLegs[i] - fox.legs[i].rotation.x) * animLerp;
+        }
+        fox.bodyGroup.position.y += (targetBodyY - fox.bodyGroup.position.y) * animLerp;
+        fox.tailPivot.rotation.x += (targetTailX - fox.tailPivot.rotation.x) * animLerp;
+        fox.tailPivot.rotation.y += (targetTailY - fox.tailPivot.rotation.y) * animLerp;
+        fox.neck.rotation.y += (targetNeckY - fox.neck.rotation.y) * animLerp;
+
+        // 5. Landmark Awakening & Nature Restoration
+        landmarks.forEach((lm) => {
+          const dist = Math.hypot(player.x - lm.x, player.z - lm.z);
+          if (!lm.awakened && dist < 5.6) {
+            lm.awakened = true;
+            awakenedCount++;
+            NatureAudio.playAwakenWood(lm.index);
+            spawnBirdFlock(lm.x, lm.y + 4, lm.z, 5);
+            if (lm.inWater) {
+              if (lm.y < WATER_LEVEL - 0.65) {
+                spawnGiantBlueFish(lm.x, lm.z);
+              } else {
+                spawnWildOtter(lm.x, lm.z);
+              }
+            } else {
+              spawnLandLandmarkAnimal(lm.x, lm.z, lm.index);
+            }
+          }
+
+          if (lm.awakened && lm.progress < 1) {
+            lm.progress = Math.min(1, lm.progress + dt * 0.85);
+            const ease = 1 - Math.pow(1 - lm.progress, 3);
+            lm.puffs.forEach((p, idx) => {
+              const s = ease * (0.92 + Math.sin(elapsed * 2 + idx) * 0.05);
+              p.scale.setScalar(s);
+            });
+            lm.flowers.forEach((f, idx) => {
+              const delay = (idx / lm.flowers.length) * 0.4;
+              const localT = Math.max(0, Math.min(1, (lm.progress - delay) / 0.6));
+              f.scale.setScalar(localT);
+            });
+          }
+        });
+
+        // 6. Evolving Sunlight & Atmosphere
+        const awakenedRatio = awakenedCount / landmarks.length;
+        if (awakenedRatio < 0.5) {
+          currentSky.copy(dawnSky).lerp(daySky, awakenedRatio * 2);
+        } else {
+          currentSky.copy(daySky).lerp(goldenSky, (awakenedRatio - 0.5) * 2);
+        }
+        scene.background.copy(currentSky);
+        scene.fog.color.copy(currentSky);
+        scene.fog.density = 0.0115 - awakenedRatio * 0.0038;
+
+        currentSun.copy(dawnSun).lerp(goldenSun, awakenedRatio);
+        sunLight.color.copy(currentSun);
+        sunLight.position.set(
+          player.x + 42,
+          58 - awakenedRatio * 24,
+          player.z + 32
+        );
+        sunLight.target.position.set(player.x, player.y, player.z);
+        sunLight.target.updateMatrixWorld();
+
+        // 7. Gentle Wind Sway on Grass & Shimmering River
+        for (let i = 0; i < placedGrass; i++) {
+          const g = grassData[i];
+          dummy.position.set(g.x, g.y, g.z);
+          dummy.rotation.set(
+            Math.cos(elapsed * 1.1 + g.phase) * 0.08,
+            g.phase,
+            Math.sin(elapsed * 1.35 + g.phase) * 0.16
+          );
+          dummy.scale.set(g.scale, g.scaleY, g.scale);
+          dummy.updateMatrix();
+          grassInstanced.setMatrixAt(i, dummy.matrix);
+        }
+        grassInstanced.instanceMatrix.needsUpdate = true;
+
+        waterMesh.position.y = WATER_LEVEL + Math.sin(elapsed * 1.8) * 0.045;
+
+        // 8. Animate Distributed Fishes & Surface Leaps
+        for (let i = 0; i < riverFishes.length; i++) {
+          const f = riverFishes[i];
+          f.wigglePhase += dt * (f.isLeaping ? 15.0 : 7.5 + Math.abs(f.orbitSpeed) * 8.0);
+          const prevX = f.group.position.x;
+          const prevZ = f.group.position.z;
+
+          const speedMult = f.isLeaping ? 1.45 : 1.0;
+          f.orbitAngle += f.orbitSpeed * speedMult * dt;
+
+          let nextX = f.homeX + Math.cos(f.orbitAngle) * f.swimRadius;
+          let nextZ = f.homeZ + Math.sin(f.orbitAngle) * f.swimRadius;
+          let bedY = getTerrainHeight(nextX, nextZ);
+
+          if (bedY > WATER_LEVEL - 0.42) {
+            f.orbitSpeed = -f.orbitSpeed;
+            f.orbitAngle += f.orbitSpeed * speedMult * dt * 2.5;
+            f.swimRadius = Math.max(0.55, f.swimRadius * 0.8);
+            nextX = f.homeX + Math.cos(f.orbitAngle) * f.swimRadius;
+            nextZ = f.homeZ + Math.sin(f.orbitAngle) * f.swimRadius;
+            bedY = getTerrainHeight(nextX, nextZ);
+            if (bedY > WATER_LEVEL - 0.38) {
+              nextX = f.homeX;
+              nextZ = f.homeZ;
+              bedY = getTerrainHeight(nextX, nextZ);
+            }
+          }
+
+          const normalSwimY = Math.min(
+            WATER_LEVEL - 0.24,
+            Math.max(bedY + 0.2, WATER_LEVEL - f.depthOffset + Math.sin(elapsed * 1.6 + i) * 0.08)
+          );
+
+          let targetY = normalSwimY;
+          let pitchAngle = 0;
+
+          if (!f.isLeaping) {
+            f.leapTimer -= dt;
+            if (f.leapTimer <= 0 && WATER_LEVEL - bedY > 0.45) {
+              f.isLeaping = true;
+              f.leapY = normalSwimY;
+              f.leapVy = 3.8 + Math.random() * 1.1;
+              f.wasAboveWater = false;
+            }
+          } else {
+            f.leapVy -= 9.8 * dt;
+            f.leapY += f.leapVy * dt;
+            targetY = f.leapY;
+
+            const isAboveWater = f.leapY >= WATER_LEVEL - 0.02;
+            if (isAboveWater !== f.wasAboveWater) {
+              f.wasAboveWater = isAboveWater;
+              const distToFox = Math.hypot(nextX - player.x, nextZ - player.z);
+              spawnFishSplashEffect(nextX, nextZ, distToFox);
+            }
+
+            pitchAngle = -Math.max(-0.85, Math.min(0.85, f.leapVy * 0.24));
+
+            if (f.leapVy < 0 && f.leapY <= normalSwimY) {
+              f.isLeaping = false;
+              f.leapTimer = 18.0 + Math.random() * 48.0;
+              targetY = normalSwimY;
+              pitchAngle = 0;
+            }
+          }
+
+          f.group.position.set(nextX, targetY, nextZ);
+
+          const dx = nextX - prevX;
+          const dz = nextZ - prevZ;
+          if (Math.hypot(dx, dz) > 0.0001) {
+            f.group.rotation.y = Math.atan2(dx, dz);
+          }
+          f.group.rotation.x = pitchAngle;
+          f.tailPivot.rotation.y = Math.sin(f.wigglePhase) * 0.42;
+        }
+
+        // Update water splash rings and droplets
+        for (let i = fishSplashes.length - 1; i >= 0; i--) {
+          const sp = fishSplashes[i];
+          sp.age += dt;
+          const t = sp.age / sp.maxAge;
+          if (t >= 1) {
+            scene.remove(sp.ring);
+            sp.ring.geometry.dispose();
+            sp.ringMat.dispose();
+            for (let d = 0; d < sp.droplets.length; d++) {
+              scene.remove(sp.droplets[d].mesh);
+            }
+            fishSplashes.splice(i, 1);
+            continue;
+          }
+
+          const scaleRing = 1 + t * 5.2;
+          sp.ring.scale.set(scaleRing, scaleRing, 1);
+          sp.ringMat.opacity = 0.78 * (1 - t);
+
+          for (let d = 0; d < sp.droplets.length; d++) {
+            const dr = sp.droplets[d];
+            dr.vy -= 9.5 * dt;
+            dr.mesh.position.x += dr.vx * dt;
+            dr.mesh.position.y += dr.vy * dt;
+            dr.mesh.position.z += dr.vz * dt;
+            const dropScale = Math.max(0.01, 1 - t * 0.85);
+            dr.mesh.scale.setScalar(dropScale);
+          }
+        }
+
+        // 9. Animate Birds, Wild Deer, Crocodiles & Forest Motes
+        birds.forEach((b) => {
+          b.angle += b.speed * dt;
+          b.flapPhase += dt * 11;
+          b.group.position.x = b.cx + Math.cos(b.angle) * b.radius;
+          b.group.position.z = b.cz + Math.sin(b.angle) * b.radius;
+          b.group.position.y = b.cy + Math.sin(b.angle * 2) * 1.2;
+          b.group.rotation.y = -b.angle;
+
+          const flap = Math.sin(b.flapPhase) * 0.55;
+          b.leftWing.rotation.z = flap;
+          b.rightWing.rotation.z = -flap;
+        });
+
+        deers.forEach((d) => {
+          d.timer -= dt;
+          const distFromHome = Math.hypot(d.x - d.homeX, d.z - d.homeZ);
+
+          if (distFromHome > 17.25) {
+            d.moving = true;
+            const angleToHome = Math.atan2(d.homeX - d.x, d.homeZ - d.z);
+            d.yaw = angleToHome + (Math.random() - 0.5) * 0.6;
+            d.timer = 1.8 + Math.random() * 2.0;
+          } else if (d.timer <= 0) {
+            d.moving = !d.moving;
+            d.timer = 2.0 + Math.random() * 3.8;
+            if (d.moving) {
+              d.yaw += (Math.random() - 0.5) * 2.4;
+            }
+          }
+
+          if (d.moving) {
+            const nextX = d.x + Math.sin(d.yaw) * 2.0 * dt;
+            const nextZ = d.z + Math.cos(d.yaw) * 2.0 * dt;
+            const curGround = getTerrainHeight(d.x, d.z);
+            const nextGround = getTerrainHeight(nextX, nextZ);
+            const slopeStep = Math.abs(nextGround - curGround) / Math.max(0.01, 2.0 * dt);
+
+            // Keep deer on dry land, gentle slopes, and inside 1.5x shrine territory (18.75)
+            if (
+              nextGround > WATER_LEVEL + 0.15 &&
+              slopeStep < 0.72 &&
+              Math.hypot(nextX - d.homeX, nextZ - d.homeZ) <= 18.75
+            ) {
+              d.x = nextX;
+              d.z = nextZ;
+              if (resolveColliderPush(d, 0.52)) {
+                d.yaw += Math.PI * 0.65 + (Math.random() - 0.5) * 0.6;
+              }
+            } else {
+              d.yaw = Math.atan2(d.homeX - d.x, d.homeZ - d.z) + (Math.random() - 0.5) * 0.9;
+            }
+          }
+          const dy = getTerrainHeight(d.x, d.z);
+          d.group.position.set(d.x, dy, d.z);
+          d.group.rotation.y = d.yaw;
+        });
+
+        squirrels.forEach((sq) => {
+          sq.timer -= dt;
+          const distFromHome = Math.hypot(sq.x - sq.homeX, sq.z - sq.homeZ);
+
+          if (distFromHome > 17.25) {
+            sq.moving = true;
+            sq.yaw = Math.atan2(sq.homeX - sq.x, sq.homeZ - sq.z) + (Math.random() - 0.5) * 0.6;
+            sq.timer = 1.4 + Math.random() * 1.8;
+          } else if (sq.timer <= 0) {
+            sq.moving = !sq.moving;
+            sq.timer = 1.2 + Math.random() * 2.6;
+            if (sq.moving) {
+              sq.yaw += (Math.random() - 0.5) * 2.8;
+            }
+          }
+
+          let hopY = 0;
+          if (sq.moving) {
+            sq.hopPhase += dt * 14.0;
+            const spd = 2.45;
+            const nextX = sq.x + Math.sin(sq.yaw) * spd * dt;
+            const nextZ = sq.z + Math.cos(sq.yaw) * spd * dt;
+            const curGround = getTerrainHeight(sq.x, sq.z);
+            const nextGround = getTerrainHeight(nextX, nextZ);
+            const slopeStep = Math.abs(nextGround - curGround) / Math.max(0.01, spd * dt);
+
+            if (
+              nextGround > WATER_LEVEL + 0.15 &&
+              slopeStep < 0.78 &&
+              Math.hypot(nextX - sq.homeX, nextZ - sq.homeZ) <= 18.75
+            ) {
+              sq.x = nextX;
+              sq.z = nextZ;
+              if (resolveColliderPush(sq, 0.28)) {
+                sq.yaw += Math.PI * 0.7 + (Math.random() - 0.5) * 0.6;
+              }
+            } else {
+              sq.yaw = Math.atan2(sq.homeX - sq.x, sq.homeZ - sq.z) + (Math.random() - 0.5) * 1.0;
+            }
+
+            hopY = Math.abs(Math.sin(sq.hopPhase)) * 0.12;
+            for (let l = 0; l < sq.legs.length; l++) {
+              const front = l < 2 ? 1 : -1;
+              sq.legs[l].rotation.x = Math.sin(sq.hopPhase) * 0.65 * front;
+            }
+            sq.tailPivot.rotation.x = Math.sin(sq.hopPhase) * 0.22;
+          } else {
+            sq.tailPivot.rotation.x = Math.sin(elapsed * 4.5 + sq.hopPhase) * 0.14;
+            for (let l = 0; l < sq.legs.length; l++) {
+              sq.legs[l].rotation.x = 0;
+            }
+          }
+
+          const sy = getTerrainHeight(sq.x, sq.z);
+          sq.group.position.set(sq.x, sy + hopY, sq.z);
+          sq.group.rotation.y = sq.yaw;
+        });
+
+        giantBlueFishes.forEach((bf) => {
+          bf.timer -= dt;
+          bf.wigglePhase += dt * 7.2;
+
+          const distFromShrine = Math.hypot(bf.x - bf.homeX, bf.z - bf.homeZ);
+          let targetYaw = bf.yaw;
+          const swimSpeed = 1.75;
+
+          // 1.5x patrol range (14.25 -> 15.75 max)
+          if (distFromShrine > 14.25) {
+            targetYaw = Math.atan2(bf.homeX - bf.x, bf.homeZ - bf.z);
+            bf.wanderAngle = targetYaw;
+          } else {
+            if (bf.timer <= 0) {
+              bf.timer = 1.8 + Math.random() * 2.8;
+              bf.wanderAngle += (Math.random() - 0.5) * 2.2;
+            }
+            targetYaw = bf.wanderAngle;
+          }
+
+          let diff = targetYaw - bf.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          bf.yaw += diff * Math.min(1, dt * 2.8);
+
+          const nextX = bf.x + Math.sin(bf.yaw) * swimSpeed * dt;
+          const nextZ = bf.z + Math.cos(bf.yaw) * swimSpeed * dt;
+          const nextBed = getTerrainHeight(nextX, nextZ);
+
+          if (nextBed < WATER_LEVEL - 0.42 && Math.hypot(nextX - bf.homeX, nextZ - bf.homeZ) <= 15.75) {
+            bf.x = nextX;
+            bf.z = nextZ;
+            if (resolveColliderPush(bf, 0.55)) {
+              bf.wanderAngle += Math.PI * 0.7;
+            }
+          } else {
+            bf.wanderAngle = Math.atan2(bf.homeX - bf.x, bf.homeZ - bf.z) + (Math.random() - 0.5) * 0.9;
+            bf.yaw = bf.wanderAngle;
+          }
+
+          const curBed = getTerrainHeight(bf.x, bf.z);
+          const swimY = Math.min(
+            WATER_LEVEL - 0.34,
+            Math.max(curBed + 0.32, WATER_LEVEL - 0.52 + Math.sin(bf.wigglePhase * 0.4) * 0.08)
+          );
+
+          bf.group.position.set(bf.x, swimY, bf.z);
+          bf.group.rotation.y = bf.yaw;
+          bf.tailPivot.rotation.y = Math.sin(bf.wigglePhase) * 0.42;
+        });
+
+        otters.forEach((ot) => {
+          ot.timer -= dt;
+          ot.gaitPhase += dt * 6.5;
+
+          const distFromShrine = Math.hypot(ot.x - ot.homeX, ot.z - ot.homeZ);
+          let targetYaw = ot.yaw;
+          const moveSpeed = 1.85;
+
+          // 1.5x territory radius (15.75 -> 17.5 max)
+          if (distFromShrine > 15.75) {
+            targetYaw = Math.atan2(ot.homeX - ot.x, ot.homeZ - ot.z);
+            ot.wanderAngle = targetYaw;
+          } else {
+            if (ot.timer <= 0) {
+              ot.timer = 2.0 + Math.random() * 3.0;
+              ot.wanderAngle += (Math.random() - 0.5) * 2.4;
+            }
+            targetYaw = ot.wanderAngle;
+          }
+
+          let diff = targetYaw - ot.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          ot.yaw += diff * Math.min(1, dt * 2.8);
+
+          const nextX = ot.x + Math.sin(ot.yaw) * moveSpeed * dt;
+          const nextZ = ot.z + Math.cos(ot.yaw) * moveSpeed * dt;
+          const curGround = getTerrainHeight(ot.x, ot.z);
+          const nextGround = getTerrainHeight(nextX, nextZ);
+          const slopeStep = Math.abs(nextGround - curGround) / Math.max(0.01, moveSpeed * dt);
+
+          // Keep otter in water or gentle shoreline banks without getting stuck on steep hills
+          if (
+            nextGround < WATER_LEVEL + 0.75 &&
+            slopeStep < 0.68 &&
+            Math.hypot(nextX - ot.homeX, nextZ - ot.homeZ) <= 17.5
+          ) {
+            ot.x = nextX;
+            ot.z = nextZ;
+            if (resolveColliderPush(ot, 0.36)) {
+              ot.wanderAngle += Math.PI * 0.7 + (Math.random() - 0.5) * 0.6;
+            }
+          } else {
+            ot.wanderAngle = Math.atan2(ot.homeX - ot.x, ot.homeZ - ot.z) + (Math.random() - 0.5) * 0.9;
+          }
+
+          const otterGround = getTerrainHeight(ot.x, ot.z);
+          const inWater = otterGround < WATER_LEVEL - 0.14;
+          const targetY = inWater
+            ? WATER_LEVEL - 0.15 + Math.sin(ot.gaitPhase * 0.8) * 0.03
+            : otterGround;
+
+          ot.group.position.set(ot.x, targetY, ot.z);
+          ot.group.rotation.y = ot.yaw;
+          ot.tailPivot.rotation.y = Math.sin(ot.gaitPhase) * (inWater ? 0.45 : 0.25);
+
+          for (let l = 0; l < ot.legs.length; l++) {
+            const phase = ot.gaitPhase + (l % 2 === 0 ? 0 : Math.PI);
+            ot.legs[l].rotation.x = Math.sin(phase) * (inWater ? 0.3 : 0.55);
+          }
+        });
+
+        const mPos = moteGeo.attributes.position;
+        for (let i = 0; i < MOTE_COUNT; i++) {
+          let mx = mPos.getX(i) + Math.cos(elapsed * 0.6 + moteSeed[i]) * 0.45 * dt;
+          let my = mPos.getY(i) + Math.sin(elapsed * 0.9 + moteSeed[i]) * 0.25 * dt;
+          let mz = mPos.getZ(i) + Math.sin(elapsed * 0.5 + moteSeed[i]) * 0.45 * dt;
+
+          if (mx - player.x > 45) mx -= 90;
+          if (mx - player.x < -45) mx += 90;
+          if (mz - player.z > 45) mz -= 90;
+          if (mz - player.z < -45) mz += 90;
+
+          mPos.setXYZ(i, mx, my, mz);
+        }
+        mPos.needsUpdate = true;
+
+        // 10. Update Procedural Nature Soundscape
+        const rDist = getRiverDistance(player.x, player.z);
+        const riverProx = Math.max(0, 1 - rDist / 26);
+        NatureAudio.updateEnvironment(elapsed, riverProx, speedRatio, awakenedRatio);
+
+        // 11. Smooth Third-Person Follow Camera with Terrain Clearance
+        const camDist = 8.4;
+        const idealCamX = player.x + Math.sin(camYaw) * Math.cos(camPitch) * camDist;
+        const idealCamZ = player.z + Math.cos(camYaw) * Math.cos(camPitch) * camDist;
+        const idealCamY = Math.max(
+          getTerrainHeight(idealCamX, idealCamZ) + 1.15,
+          player.y + 1.6 + Math.sin(camPitch) * camDist
+        );
+
+        camera.position.lerp(new THREE.Vector3(idealCamX, idealCamY, idealCamZ), Math.min(1, dt * 8.5));
+        camera.lookAt(player.x, player.y + 1.1, player.z);
+
+        renderer.render(scene, camera);
+      }
+
+      window.onload = function () {
+        animate();
+      };
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stacking</title>
+    <script src="preview-optimizer.js"></script>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Matter.js Physics Engine -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+    
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            overflow: hidden;
+        }
+
+        body, html {
+            width: 100%;
+            height: 100%;
+            background-color: #090d16;
+            cursor: none;
+        }
+
+        body.show-cursor,
+        body.show-cursor canvas {
+            cursor: crosshair;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            cursor: none;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Edge-to-Edge Canvas -->
+    <canvas id="physics-canvas"></canvas>
+
+    <script>
+        // Matter.js Aliases
+        const { Engine, Bodies, Composite, Mouse, MouseConstraint, Events, Body, Vector } = Matter;
+
+        // ==========================================
+        // Web Audio API 사운드 합성 시스템
+        // ==========================================
+        let audioCtx = null;
+        let isMuted = false;
+        let lastCollisionSoundTime = 0;
+
+        function initAudio() {
+            if (!audioCtx) {
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                if (AudioContextClass) {
+                    audioCtx = new AudioContextClass();
+                }
+            }
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume();
+            }
+        }
+
+        window.addEventListener('pointerdown', initAudio, { once: true });
+        window.addEventListener('keydown', initAudio, { once: true });
+
+        function playSpawnSound(size = 35) {
+            if (isMuted || !audioCtx || audioCtx.state !== 'running') return;
+
+            const now = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+
+            const baseFreq = Math.max(240, Math.min(620, 900 - size * 10));
+
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(baseFreq * 0.75, now);
+            osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.35, now + 0.09);
+
+            gain.gain.setValueAtTime(0.001, now);
+            gain.gain.linearRampToValueAtTime(0.11, now + 0.012);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            osc.start(now);
+            osc.stop(now + 0.12);
+        }
+
+        function playCollisionSound(speed, size = 35) {
+            if (isMuted || !audioCtx || audioCtx.state !== 'running') return;
+
+            const nowMs = performance.now();
+            if (nowMs - lastCollisionSoundTime < 25) return;
+            lastCollisionSoundTime = nowMs;
+
+            const now = audioCtx.currentTime;
+            const intensity = Math.min(1, Math.max(0.05, (speed - 1.5) / 14));
+            const volume = intensity * 0.16;
+            if (volume < 0.008) return;
+
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+
+            const baseFreq = Math.max(150, Math.min(540, 720 - size * 8)) * (0.95 + Math.random() * 0.1);
+
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(baseFreq * 1.15, now);
+            osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.65, now + 0.08);
+
+            gain.gain.setValueAtTime(0.001, now);
+            gain.gain.linearRampToValueAtTime(volume, now + 0.005);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            osc.start(now);
+            osc.stop(now + 0.1);
+        }
+
+        // ==========================================
+        // 상태 설정: 커서 표시 & 외부 게임 트리거
+        // ==========================================
+        let isCursorVisible = false;
+        let isTriggerActivated = false;
+
+        // 스폰 개수 제한 설정
+        const INITIAL_MAX_OBJECTS = 12;      // 트리거 발동 이전 최대 개수
+        const POST_TRIGGER_AUTO_MAX = 48;    // 트리거 발동 이후 자동 스폰 최대 개수
+        const POST_TRIGGER_MANUAL_MAX = 72;  // 트리거 발동 이후 수동 스폰 최대 개수
+
+        function setCursorVisibility(visible) {
+            isCursorVisible = visible;
+            if (visible) {
+                document.body.classList.add('show-cursor');
+            } else {
+                document.body.classList.remove('show-cursor');
+            }
+        }
+
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                setCursorVisibility(!isCursorVisible);
+            } else if (e.key === 'm' || e.key === 'M') {
+                isMuted = !isMuted;
+            }
+        });
+
+        window.unlockStackingLimit = function() {
+            isTriggerActivated = true;
+        };
+
+        window.resetStackingLimit = function() {
+            isTriggerActivated = false;
+        };
+
+        window.addEventListener('stacking-trigger', () => {
+            isTriggerActivated = true;
+        });
+
+        window.addEventListener('message', (event) => {
+            const data = event.data;
+            if (
+                data === 'UNLOCK_STACKING' ||
+                data === 'STACKING_TRIGGER' ||
+                (data && (data.type === 'UNLOCK_STACKING' || data.type === 'STACKING_TRIGGER' || data.trigger === true))
+            ) {
+                isTriggerActivated = true;
+            } else if (data === 'LOCK_STACKING' || (data && data.type === 'LOCK_STACKING')) {
+                isTriggerActivated = false;
+            }
+        });
+
+        function getDynamicObjectCount() {
+            return Composite.allBodies(engine.world).filter(b => !b.isStatic).length;
+        }
+
+        // 스폰 타입('auto' | 'manual')에 따른 추가 소환 가능 여부 확인
+        function canSpawnMore(spawnType = 'manual') {
+            const currentCount = getDynamicObjectCount();
+
+            if (!isTriggerActivated) {
+                return currentCount < INITIAL_MAX_OBJECTS;
+            }
+
+            if (spawnType === 'auto') {
+                return currentCount < POST_TRIGGER_AUTO_MAX;
+            }
+
+            return currentCount < POST_TRIGGER_MANUAL_MAX;
+        }
+
+        // ==========================================
+        // 기존 물리 시뮬레이션 설정
+        // ==========================================
+        const PALETTE = [
+            '#FF2A6D', '#05D9E8', '#00FF66', '#FFDD00', 
+            '#FF6000', '#7A04EB', '#12DA62', '#FF007F'
+        ];
+
+        const canvas = document.getElementById('physics-canvas');
+        const ctx = canvas.getContext('2d');
+        let width = canvas.width = window.innerWidth;
+        let height = canvas.height = window.innerHeight;
+
+        const engine = Engine.create({
+            gravity: { x: 0, y: 1.1 }
+        });
+
+        const WALL_CATEGORY = 0x0002;
+        const OBJECT_CATEGORY = 0x0001;
+
+        let ground, leftWall, rightWall;
+        const wallThickness = 250;
+
+        function buildBoundaries() {
+            if (ground) Composite.remove(engine.world, [ground, leftWall, rightWall]);
+
+            const wallOptions = {
+                isStatic: true,
+                collisionFilter: {
+                    category: WALL_CATEGORY,
+                    mask: OBJECT_CATEGORY
+                }
+            };
+
+            ground = Bodies.rectangle(width / 2, height + wallThickness / 2 - 15, width + wallThickness * 2, wallThickness, {
+                ...wallOptions,
+                friction: 0.9,
+                restitution: 0.2
+            });
+
+            leftWall = Bodies.rectangle(-wallThickness / 2, height / 2, wallThickness, height * 4, {
+                ...wallOptions,
+                friction: 0.5
+            });
+
+            rightWall = Bodies.rectangle(width + wallThickness / 2, height / 2, wallThickness, height * 4, {
+                ...wallOptions,
+                friction: 0.5
+            });
+
+            Composite.add(engine.world, [ground, leftWall, rightWall]);
+        }
+
+        buildBoundaries();
+
+        class Particle {
+            constructor(x, y, color, vx, vy, size) {
+                this.x = x;
+                this.y = y;
+                this.vx = vx || (Math.random() - 0.5) * 5;
+                this.vy = vy || (Math.random() - 0.5) * 5;
+                this.size = size || Math.random() * 3.5 + 1.5;
+                this.color = color;
+                this.life = 1.0;
+                this.decay = Math.random() * 0.03 + 0.015;
+            }
+
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.life -= this.decay;
+            }
+
+            draw(ctx) {
+                ctx.save();
+                ctx.globalAlpha = Math.max(0, this.life);
+                ctx.fillStyle = this.color;
+                ctx.shadowColor = this.color;
+                ctx.shadowBlur = 8;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+            }
+        }
+
+        const particles = [];
+
+        function getAspectConfig() {
+            const aspectRatio = width / height;
+            const baseUnit = Math.min(width, height);
+
+            const minSize = Math.max(20, baseUnit * 0.03);
+            const maxSize = Math.max(42, baseUnit * 0.062);
+
+            let spreadRatio;
+            if (aspectRatio < 0.85) {
+                spreadRatio = 0.35;
+            } else if (aspectRatio <= 1.5) {
+                spreadRatio = 0.55;
+            } else {
+                spreadRatio = Math.min(0.82, 0.55 + (aspectRatio - 1.5) * 0.25);
+            }
+
+            const safeMargin = maxSize * 1.2;
+            const maxAllowedSpan = Math.max(0, width - safeMargin * 2);
+            const spawnSpan = Math.min(width * spreadRatio, maxAllowedSpan);
+
+            return {
+                minX: (width - spawnSpan) / 2,
+                maxX: (width + spawnSpan) / 2,
+                minSize,
+                maxSize,
+                aspectRatio
+            };
+        }
+
+        function spawnObject(x, y, customRadius, spawnType = 'manual') {
+            if (!canSpawnMore(spawnType)) return null;
+
+            const config = getAspectConfig();
+            const size = customRadius || (Math.random() * (config.maxSize - config.minSize) + config.minSize);
+            const color = PALETTE[Math.floor(Math.random() * PALETTE.length)];
+            const shapeTypes = ['box', 'circle', 'capsule', 'star', 'diamond', 'triangle'];
+            const type = shapeTypes[Math.floor(Math.random() * shapeTypes.length)];
+
+            const options = {
+                restitution: 0.25,
+                friction: 0.6,
+                density: 0.0012,
+                frictionAir: 0.001,
+                collisionFilter: {
+                    category: OBJECT_CATEGORY,
+                    mask: OBJECT_CATEGORY | WALL_CATEGORY
+                }
+            };
+
+            let body;
+
+            switch (type) {
+                case 'circle':
+                    body = Bodies.circle(x, y, size / 2, options);
+                    break;
+                case 'triangle':
+                    body = Bodies.polygon(x, y, 3, size / 1.4, options);
+                    break;
+                case 'diamond':
+                    body = Bodies.polygon(x, y, 4, size / 1.4, options);
+                    Body.setAngle(body, Math.PI / 4);
+                    break;
+                case 'capsule':
+                    body = Bodies.rectangle(x, y, size * 1.5, size * 0.75, {
+                        ...options,
+                        chamfer: { radius: size * 0.35 }
+                    });
+                    break;
+                case 'star':
+                    const points = [];
+                    const numPoints = 5;
+                    for (let i = 0; i < numPoints * 2; i++) {
+                        const r = (i % 2 === 0) ? size / 1.2 : size / 2.8;
+                        const angle = (i * Math.PI) / numPoints;
+                        points.push({ x: r * Math.sin(angle), y: -r * Math.cos(angle) });
+                    }
+                    body = Bodies.fromVertices(x, y, [points], options);
+                    if (!body) body = Bodies.circle(x, y, size / 2, options);
+                    break;
+                case 'box':
+                default:
+                    body = Bodies.rectangle(x, y, size, size, {
+                        ...options,
+                        chamfer: { radius: 5 }
+                    });
+                    break;
+            }
+
+            body.customMeta = {
+                color: color,
+                size: size,
+                trail: []
+            };
+
+            Composite.add(engine.world, body);
+            playSpawnSound(size);
+            return body;
+        }
+
+        let autoSpawnInterval = 450;
+        let lastAutoSpawnTime = 0;
+
+        function handleAutoSpawner(time) {
+            if (!canSpawnMore('auto')) return;
+
+            if (time - lastAutoSpawnTime > autoSpawnInterval) {
+                const { minX, maxX, maxSize } = getAspectConfig();
+                const spawnX = minX + Math.random() * (maxX - minX);
+                spawnObject(spawnX, -maxSize, null, 'auto');
+                lastAutoSpawnTime = time;
+            }
+        }
+
+        const mouse = Mouse.create(canvas);
+        const mouseConstraint = MouseConstraint.create(engine, {
+            mouse: mouse,
+            collisionFilter: {
+                mask: OBJECT_CATEGORY
+            },
+            constraint: {
+                stiffness: 0.15,
+                damping: 0.05,
+                render: { visible: false }
+            }
+        });
+
+        Composite.add(engine.world, mouseConstraint);
+
+        let mousePos = { x: 0, y: 0 };
+        let isMouseDown = false;
+        let dragTrailTimer = 0;
+
+        Events.on(engine, 'collisionStart', (event) => {
+            event.pairs.forEach((pair) => {
+                const speedA = Vector.magnitude(pair.bodyA.velocity);
+                const speedB = Vector.magnitude(pair.bodyB.velocity);
+                const relativeSpeed = Math.abs(speedA - speedB);
+
+                if (relativeSpeed > 1.8) {
+                    const contactPoint = pair.activeContacts[0]?.vertex || pair.bodyA.position;
+                    const color = pair.bodyA.customMeta?.color || pair.bodyB.customMeta?.color || '#ffffff';
+                    const targetSize = pair.bodyA.customMeta?.size || pair.bodyB.customMeta?.size || 35;
+
+                    playCollisionSound(relativeSpeed, targetSize);
+
+                    const particleCount = Math.min(Math.floor(relativeSpeed * 3), 12);
+                    for (let i = 0; i < particleCount; i++) {
+                        particles.push(new Particle(contactPoint.x, contactPoint.y, color));
+                    }
+                }
+            });
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            mousePos.x = e.clientX;
+            mousePos.y = e.clientY;
+
+            if (mouseConstraint.body) {
+                dragTrailTimer++;
+                if (dragTrailTimer % 2 === 0) {
+                    const color = mouseConstraint.body.customMeta?.color || '#00E5FF';
+                    particles.push(new Particle(
+                        e.clientX + (Math.random() - 0.5) * 10,
+                        e.clientY + (Math.random() - 0.5) * 10,
+                        color,
+                        (Math.random() - 0.5) * 2,
+                        (Math.random() - 0.5) * 2,
+                        Math.random() * 3 + 1
+                    ));
+                }
+            }
+        });
+
+        window.addEventListener('mousedown', (e) => {
+            isMouseDown = true;
+            initAudio();
+
+            if (e.button === 2) e.preventDefault();
+
+            setTimeout(() => {
+                if (!mouseConstraint.body && (e.button === 0 || e.button === 2)) {
+                    const spawned = spawnObject(e.clientX, e.clientY, null, 'manual');
+                    if (spawned) {
+                        for (let i = 0; i < 8; i++) {
+                            particles.push(new Particle(e.clientX, e.clientY, '#ffffff', null, null, 2.5));
+                        }
+                    }
+                }
+            }, 10);
+        });
+
+        window.addEventListener('mouseup', () => {
+            isMouseDown = false;
+        });
+
+        window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+        window.addEventListener('wheel', (e) => {
+            const hoveredBody = Matter.Query.point(Composite.allBodies(engine.world), mousePos)[0];
+
+            if (hoveredBody && !hoveredBody.isStatic) {
+                const scaleFactor = e.deltaY < 0 ? 1.12 : 0.88;
+                Body.scale(hoveredBody, scaleFactor, scaleFactor);
+                if (hoveredBody.customMeta) hoveredBody.customMeta.size *= scaleFactor;
+            } else {
+                if (e.deltaY < 0) {
+                    autoSpawnInterval = Math.max(120, autoSpawnInterval - 50);
+                } else {
+                    autoSpawnInterval = Math.min(1500, autoSpawnInterval + 50);
+                }
+            }
+        }, { passive: true });
+
+        window.addEventListener('dblclick', (e) => {
+            const bodies = Composite.allBodies(engine.world);
+            bodies.forEach(b => {
+                if (!b.isStatic) Composite.remove(engine.world, b);
+            });
+
+            for (let i = 0; i < 30; i++) {
+                particles.push(new Particle(
+                    e.clientX, e.clientY,
+                    PALETTE[Math.floor(Math.random() * PALETTE.length)],
+                    (Math.random() - 0.5) * 12,
+                    (Math.random() - 0.5) * 12,
+                    Math.random() * 4 + 2
+                ));
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            const prevWidth = width;
+            const prevHeight = height;
+
+            width = canvas.width = window.innerWidth;
+            height = canvas.height = window.innerHeight;
+            buildBoundaries();
+
+            const scaleX = prevWidth > 0 ? width / prevWidth : 1;
+            const deltaY = height - prevHeight;
+
+            Composite.allBodies(engine.world).forEach((body) => {
+                if (body.isStatic) return;
+                const radius = (body.customMeta?.size || 30) * 0.5;
+                const newX = Math.max(radius + 5, Math.min(width - radius - 5, body.position.x * scaleX));
+                const newY = Math.min(height - radius - 15, body.position.y + deltaY);
+                Body.setPosition(body, { x: newX, y: newY });
+            });
+        });
+
+        function animate(timestamp) {
+            Engine.update(engine, 1000 / 60);
+
+            handleAutoSpawner(timestamp);
+
+            const bgGrad = ctx.createRadialGradient(
+                mousePos.x || width / 2, mousePos.y || height / 2, 10,
+                width / 2, height / 2, Math.max(width, height) * 0.85
+            );
+            bgGrad.addColorStop(0, '#111827');
+            bgGrad.addColorStop(1, '#070a11');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, width, height);
+
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.update();
+                p.draw(ctx);
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+
+            const bodies = Composite.allBodies(engine.world);
+
+            bodies.forEach((body) => {
+                if (body.isStatic) return;
+
+                if (body.position.y > height + 200 || body.position.x < -200 || body.position.x > width + 200) {
+                    Composite.remove(engine.world, body);
+                    return;
+                }
+
+                const meta = body.customMeta || { color: '#05D9E8' };
+
+                ctx.save();
+                ctx.translate(body.position.x, body.position.y);
+                ctx.rotate(body.angle);
+
+                ctx.shadowColor = meta.color;
+                ctx.shadowBlur = Vector.magnitude(body.velocity) > 4 ? 15 : 6;
+                ctx.fillStyle = meta.color;
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+                ctx.lineWidth = 1.5;
+
+                ctx.beginPath();
+                const verts = body.vertices;
+                ctx.moveTo(verts[0].x - body.position.x, verts[0].y - body.position.y);
+                for (let j = 1; j < verts.length; j++) {
+                    ctx.lineTo(verts[j].x - body.position.x, verts[j].y - body.position.y);
+                }
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.restore();
+            });
+
+            // 마우스 위치에 흰색 원(Halo) 항상 표시
+            if (mousePos.x && mousePos.y) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(mousePos.x, mousePos.y, isMouseDown ? 12 : 20, 0, Math.PI * 2);
+                ctx.strokeStyle = isMouseDown ? 'rgba(255,255,255,0.6)' : 'rgba(255,255,255,0.15)';
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            requestAnimationFrame(animate);
+        }
+
+        requestAnimationFrame(animate);
+    </script>
+</body>
+</html>

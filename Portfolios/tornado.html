@@ -1,0 +1,3073 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 토네이도 마을 생존 시뮬레이션</title>
+    <script src="preview-optimizer.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        body, html {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #06090f;
+            cursor: crosshair;
+        }
+        #canvas-container {
+            width: 100%;
+            height: 100%;
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: 1;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+
+    <script>
+        // --- 전역 스케일 상수 ---
+        const WORLD_SCALE = 0.2;    // 모든 오브젝트(집, 차, 나무, 자전거, 주민) 개별 크기 유지
+        const MAP_SCALE = 0.5;      // 땅(맵) 및 울타리 영역 2배 축소
+        const TORNADO_SCALE = 0.24; // 토네이도 크기 2배 축소 (0.48 -> 0.24)
+
+        // --- Web Audio API 절차적 입체 사운드 엔진 ---
+        const SoundEngine = {
+            ctx: null,
+            masterGain: null,
+            noiseBuffer: null,
+            brownNoiseBuffer: null,
+            crackDistortion: null,
+            tornadoGain: null,
+            tornadoFilter: null,
+            tornadoSubOsc: null,
+            tornadoSubGain: null,
+            windGain: null,
+            windFilter: null,
+            initialized: false,
+
+            createDistortionCurve(amount = 45) {
+                const nSamples = 44100;
+                const curve = new Float32Array(nSamples);
+                const deg = Math.PI / 180;
+                for (let i = 0; i < nSamples; i++) {
+                    const x = (i * 2) / nSamples - 1;
+                    curve[i] = ((3 + amount) * x * 20 * deg) / (Math.PI + amount * Math.abs(x));
+                }
+                return curve;
+            },
+
+            init() {
+                if (this.initialized) {
+                    if (this.ctx && this.ctx.state === 'suspended') {
+                        this.ctx.resume();
+                    }
+                    return;
+                }
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+
+                this.ctx = new AudioCtx();
+
+                const compressor = this.ctx.createDynamicsCompressor();
+                compressor.threshold.value = -10;
+                compressor.knee.value = 12;
+                compressor.ratio.value = 6;
+                compressor.attack.value = 0.003;
+                compressor.release.value = 0.25;
+                compressor.connect(this.ctx.destination);
+
+                this.masterGain = this.ctx.createGain();
+                this.masterGain.gain.value = 0.92;
+                this.masterGain.connect(compressor);
+
+                this.crackDistortion = this.ctx.createWaveShaper();
+                this.crackDistortion.curve = this.createDistortionCurve(65);
+                this.crackDistortion.oversample = '2x';
+                this.crackDistortion.connect(this.masterGain);
+
+                const sampleRate = this.ctx.sampleRate;
+                const length = sampleRate * 3;
+                this.noiseBuffer = this.ctx.createBuffer(1, length, sampleRate);
+                this.brownNoiseBuffer = this.ctx.createBuffer(1, length, sampleRate);
+
+                const whiteData = this.noiseBuffer.getChannelData(0);
+                const brownData = this.brownNoiseBuffer.getChannelData(0);
+                let lastOut = 0.0;
+
+                for (let i = 0; i < length; i++) {
+                    const white = Math.random() * 2 - 1;
+                    whiteData[i] = white;
+                    lastOut = (lastOut + (0.025 * white)) / 1.025;
+                    brownData[i] = lastOut * 3.2;
+                }
+
+                // 1. 토네이도 연속 굉음 루프
+                const tornadoSrc = this.ctx.createBufferSource();
+                tornadoSrc.buffer = this.brownNoiseBuffer;
+                tornadoSrc.loop = true;
+
+                this.tornadoFilter = this.ctx.createBiquadFilter();
+                this.tornadoFilter.type = 'lowpass';
+                this.tornadoFilter.frequency.value = 140;
+                this.tornadoFilter.Q.value = 1.6;
+
+                this.tornadoGain = this.ctx.createGain();
+                this.tornadoGain.gain.value = 0.01;
+
+                tornadoSrc.connect(this.tornadoFilter);
+                this.tornadoFilter.connect(this.tornadoGain);
+                this.tornadoGain.connect(this.masterGain);
+                tornadoSrc.start();
+
+                this.tornadoSubOsc = this.ctx.createOscillator();
+                this.tornadoSubOsc.type = 'sawtooth';
+                this.tornadoSubOsc.frequency.value = 42;
+                const subFilter = this.ctx.createBiquadFilter();
+                subFilter.type = 'lowpass';
+                subFilter.frequency.value = 75;
+                this.tornadoSubGain = this.ctx.createGain();
+                this.tornadoSubGain.gain.value = 0.005;
+
+                this.tornadoSubOsc.connect(subFilter);
+                subFilter.connect(this.tornadoSubGain);
+                this.tornadoSubGain.connect(this.masterGain);
+                this.tornadoSubOsc.start();
+
+                // 2. 바람 소리 연속 루프
+                const windSrc = this.ctx.createBufferSource();
+                windSrc.buffer = this.noiseBuffer;
+                windSrc.loop = true;
+
+                this.windFilter = this.ctx.createBiquadFilter();
+                this.windFilter.type = 'bandpass';
+                this.windFilter.frequency.value = 320;
+                this.windFilter.Q.value = 2.4;
+
+                this.windGain = this.ctx.createGain();
+                this.windGain.gain.value = 0.015;
+
+                windSrc.connect(this.windFilter);
+                this.windFilter.connect(this.windGain);
+                this.windGain.connect(this.masterGain);
+                windSrc.start();
+
+                this.initialized = true;
+            },
+
+            updateContinuousAudio(distToTornado, intensity, playerSpeedRatio, time) {
+                if (!this.initialized || !this.ctx) return;
+                if (this.ctx.state === 'suspended') this.ctx.resume();
+
+                const now = this.ctx.currentTime;
+                const maxHearDist = 110 * WORLD_SCALE;
+                const proximity = Math.max(0, Math.min(1, 1 - distToTornado / maxHearDist));
+                const powerCurve = Math.pow(proximity, 1.45);
+
+                const targetTornadoVol = (0.03 + powerCurve * 0.56) * Math.min(1.4, 0.75 + intensity * 0.28);
+                const targetTornadoFreq = 95 + powerCurve * 240 + Math.sin(time * 3.1) * 18;
+                this.tornadoGain.gain.setTargetAtTime(targetTornadoVol, now, 0.08);
+                this.tornadoFilter.frequency.setTargetAtTime(targetTornadoFreq, now, 0.08);
+                this.tornadoSubGain.gain.setTargetAtTime(powerCurve * 0.22, now, 0.08);
+                this.tornadoSubOsc.frequency.setTargetAtTime(36 + powerCurve * 22 + Math.sin(time * 2.2) * 3, now, 0.08);
+
+                const windIntensity = Math.min(1, powerCurve * 0.85 + playerSpeedRatio * 0.25);
+                const targetWindVol = 0.02 + windIntensity * 0.25;
+                const targetWindFreq = 260 + windIntensity * 580 + Math.sin(time * 1.9) * 95;
+                this.windGain.gain.setTargetAtTime(targetWindVol, now, 0.1);
+                this.windFilter.frequency.setTargetAtTime(targetWindFreq, now, 0.1);
+            },
+
+            playLightningStrike(distance) {
+                if (!this.initialized || !this.ctx) return;
+                const now = this.ctx.currentTime;
+                const atten = Math.max(0.18, Math.min(1.0, 1.15 - distance / (160 * WORLD_SCALE)));
+
+                const crackBolts = [
+                    { offset: 0.000, dur: 0.055, peak: 0.95, freqStart: 3600, freqEnd: 950 },
+                    { offset: 0.042, dur: 0.050, peak: 0.82, freqStart: 3100, freqEnd: 820 },
+                    { offset: 0.088, dur: 0.085, peak: 1.15, freqStart: 4200, freqEnd: 620 },
+                    { offset: 0.165, dur: 0.048, peak: 0.72, freqStart: 2800, freqEnd: 780 },
+                    { offset: 0.215, dur: 0.095, peak: 0.92, freqStart: 3400, freqEnd: 460 }
+                ];
+
+                crackBolts.forEach(bolt => {
+                    const t0 = now + bolt.offset;
+                    const src = this.ctx.createBufferSource();
+                    src.buffer = this.noiseBuffer;
+
+                    const bp = this.ctx.createBiquadFilter();
+                    bp.type = 'bandpass';
+                    bp.frequency.setValueAtTime(bolt.freqStart, t0);
+                    bp.frequency.exponentialRampToValueAtTime(bolt.freqEnd, t0 + bolt.dur);
+                    bp.Q.value = 0.85;
+
+                    const gain = this.ctx.createGain();
+                    gain.gain.setValueAtTime(0.001, t0);
+                    gain.gain.linearRampToValueAtTime(bolt.peak * atten, t0 + 0.004);
+                    gain.gain.exponentialRampToValueAtTime(0.001, t0 + bolt.dur);
+
+                    src.connect(bp);
+                    bp.connect(gain);
+                    gain.connect(this.crackDistortion);
+                    src.start(t0, Math.random() * 1.8, bolt.dur + 0.01);
+                });
+
+                const punchOsc = this.ctx.createOscillator();
+                punchOsc.type = 'sawtooth';
+                punchOsc.frequency.setValueAtTime(145, now);
+                punchOsc.frequency.exponentialRampToValueAtTime(24, now + 0.34);
+
+                const punchFilter = this.ctx.createBiquadFilter();
+                punchFilter.type = 'lowpass';
+                punchFilter.frequency.setValueAtTime(260, now);
+                punchFilter.frequency.exponentialRampToValueAtTime(55, now + 0.34);
+
+                const punchGain = this.ctx.createGain();
+                punchGain.gain.setValueAtTime(0.001, now);
+                punchGain.gain.linearRampToValueAtTime(0.95 * atten, now + 0.008);
+                punchGain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+
+                punchOsc.connect(punchFilter);
+                punchFilter.connect(punchGain);
+                punchGain.connect(this.masterGain);
+                punchOsc.start(now);
+                punchOsc.stop(now + 0.38);
+            },
+
+            playThunder(distance) {
+                if (!this.initialized || !this.ctx) return;
+                const delay = Math.min(0.65, (distance / (150 * WORLD_SCALE)) * 0.45 + 0.05);
+                const tStart = this.ctx.currentTime + delay;
+                const atten = Math.max(0.22, Math.min(1.0, 1.18 - distance / (190 * WORLD_SCALE)));
+
+                const crunchDur = 1.65;
+                const crunchSrc = this.ctx.createBufferSource();
+                crunchSrc.buffer = this.noiseBuffer;
+
+                const crunchFilter = this.ctx.createBiquadFilter();
+                crunchFilter.type = 'lowpass';
+                crunchFilter.frequency.setValueAtTime(680 * atten + 180, tStart);
+                crunchFilter.frequency.exponentialRampToValueAtTime(95, tStart + crunchDur);
+                crunchFilter.Q.value = 1.3;
+
+                const crunchGain = this.ctx.createGain();
+                crunchGain.gain.setValueAtTime(0.001, tStart);
+                crunchGain.gain.linearRampToValueAtTime(0.92 * atten, tStart + 0.035);
+                crunchGain.gain.exponentialRampToValueAtTime(0.32 * atten, tStart + 0.38);
+                crunchGain.gain.linearRampToValueAtTime(0.46 * atten, tStart + 0.52);
+                crunchGain.gain.exponentialRampToValueAtTime(0.001, tStart + crunchDur);
+
+                crunchSrc.connect(crunchFilter);
+                crunchFilter.connect(crunchGain);
+                crunchGain.connect(this.masterGain);
+                crunchSrc.start(tStart, Math.random() * 1.1, crunchDur);
+
+                const rumbleDur = 3.1 + Math.random() * 0.8;
+                const rumbleSrc = this.ctx.createBufferSource();
+                rumbleSrc.buffer = this.brownNoiseBuffer;
+
+                const rumbleFilter = this.ctx.createBiquadFilter();
+                rumbleFilter.type = 'lowpass';
+                rumbleFilter.frequency.setValueAtTime(210 * atten + 75, tStart + 0.08);
+                rumbleFilter.frequency.exponentialRampToValueAtTime(42, tStart + rumbleDur);
+
+                const rumbleGain = this.ctx.createGain();
+                rumbleGain.gain.setValueAtTime(0.001, tStart + 0.08);
+                rumbleGain.gain.linearRampToValueAtTime(1.15 * atten, tStart + 0.16);
+                rumbleGain.gain.exponentialRampToValueAtTime(0.48 * atten, tStart + 0.95);
+                rumbleGain.gain.linearRampToValueAtTime(0.58 * atten, tStart + 1.25);
+                rumbleGain.gain.exponentialRampToValueAtTime(0.001, tStart + rumbleDur);
+
+                rumbleSrc.connect(rumbleFilter);
+                rumbleFilter.connect(rumbleGain);
+                rumbleGain.connect(this.masterGain);
+                rumbleSrc.start(tStart + 0.08, Math.random() * 0.5, rumbleDur);
+            },
+
+            playFootstep(isSprinting = false) {
+                if (!this.initialized || !this.ctx) return;
+                const now = this.ctx.currentTime;
+                const vol = isSprinting ? 0.24 : 0.12;
+                const pitchShift = 0.92 + Math.random() * 0.16;
+
+                const osc = this.ctx.createOscillator();
+                osc.type = 'triangle';
+                osc.frequency.setValueAtTime((isSprinting ? 115 : 92) * pitchShift, now);
+                osc.frequency.exponentialRampToValueAtTime(34, now + (isSprinting ? 0.085 : 0.07));
+
+                const oscGain = this.ctx.createGain();
+                oscGain.gain.setValueAtTime(vol, now);
+                oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+
+                osc.connect(oscGain);
+                oscGain.connect(this.masterGain);
+                osc.start(now);
+                osc.stop(now + 0.095);
+
+                const noiseSrc = this.ctx.createBufferSource();
+                noiseSrc.buffer = this.noiseBuffer;
+
+                const bp = this.ctx.createBiquadFilter();
+                bp.type = 'bandpass';
+                bp.frequency.value = (isSprinting ? 1150 : 850) * pitchShift;
+                bp.Q.value = 1.4;
+
+                const nGain = this.ctx.createGain();
+                nGain.gain.setValueAtTime(vol * 0.65, now);
+                nGain.gain.exponentialRampToValueAtTime(0.001, now + (isSprinting ? 0.08 : 0.065));
+
+                noiseSrc.connect(bp);
+                bp.connect(nGain);
+                nGain.connect(this.masterGain);
+                noiseSrc.start(now, Math.random() * 2.0, 0.09);
+            },
+
+            playObjectBreak(type, distance) {
+                if (!this.initialized || !this.ctx) return;
+                const atten = Math.max(0.06, Math.min(1, 1 - distance / (140 * WORLD_SCALE)));
+                if (atten <= 0.07) return;
+
+                const now = this.ctx.currentTime;
+                const isHeavy = (type === 'house' || type === 'car');
+                const duration = isHeavy ? 0.68 : 0.42;
+
+                const noiseSrc = this.ctx.createBufferSource();
+                noiseSrc.buffer = this.noiseBuffer;
+
+                const filter = this.ctx.createBiquadFilter();
+                filter.type = 'bandpass';
+                filter.frequency.setValueAtTime(type === 'car' || type === 'bicycle' ? 1450 : 620, now);
+                filter.frequency.exponentialRampToValueAtTime(160, now + duration);
+                filter.Q.value = type === 'car' || type === 'bicycle' ? 2.2 : 1.1;
+
+                const nGain = this.ctx.createGain();
+                nGain.gain.setValueAtTime(0.001, now);
+                nGain.gain.linearRampToValueAtTime((isHeavy ? 0.58 : 0.42) * atten, now + 0.015);
+                nGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+                noiseSrc.connect(filter);
+                filter.connect(nGain);
+                nGain.connect(this.masterGain);
+                noiseSrc.start(now, Math.random() * 1.5, duration);
+
+                const boomOsc = this.ctx.createOscillator();
+                boomOsc.type = 'sawtooth';
+                boomOsc.frequency.setValueAtTime(isHeavy ? 88 : 135, now);
+                boomOsc.frequency.exponentialRampToValueAtTime(24, now + duration * 0.85);
+
+                const boomGain = this.ctx.createGain();
+                boomGain.gain.setValueAtTime((isHeavy ? 0.45 : 0.25) * atten, now);
+                boomGain.gain.exponentialRampToValueAtTime(0.001, now + duration * 0.85);
+
+                boomOsc.connect(boomGain);
+                boomGain.connect(this.masterGain);
+                boomOsc.start(now);
+                boomOsc.stop(now + duration * 0.86);
+            },
+
+            playDebrisWhoosh(distance, speedRatio = 1.0) {
+                if (!this.initialized || !this.ctx) return;
+                const atten = Math.max(0.05, Math.min(1, 1 - distance / (38 * WORLD_SCALE)));
+                if (atten <= 0.06) return;
+
+                const now = this.ctx.currentTime;
+                const duration = 0.26;
+
+                const src = this.ctx.createBufferSource();
+                src.buffer = this.noiseBuffer;
+
+                const bp = this.ctx.createBiquadFilter();
+                bp.type = 'bandpass';
+                const peakFreq = 520 + Math.min(1.5, speedRatio) * 480;
+                bp.frequency.setValueAtTime(peakFreq * 0.55, now);
+                bp.frequency.exponentialRampToValueAtTime(peakFreq * 1.35, now + duration * 0.42);
+                bp.frequency.exponentialRampToValueAtTime(peakFreq * 0.4, now + duration);
+                bp.Q.value = 3.2;
+
+                const gain = this.ctx.createGain();
+                gain.gain.setValueAtTime(0.001, now);
+                gain.gain.linearRampToValueAtTime(0.32 * atten, now + duration * 0.4);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+                src.connect(bp);
+                bp.connect(gain);
+                gain.connect(this.masterGain);
+                src.start(now, Math.random() * 2.0, duration);
+            },
+
+            playBicycleMount() {
+                if (!this.initialized || !this.ctx) return;
+                const now = this.ctx.currentTime;
+                const osc = this.ctx.createOscillator();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(340, now);
+                osc.frequency.exponentialRampToValueAtTime(620, now + 0.09);
+
+                const gain = this.ctx.createGain();
+                gain.gain.setValueAtTime(0.18, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+
+                osc.connect(gain);
+                gain.connect(this.masterGain);
+                osc.start(now);
+                osc.stop(now + 0.12);
+            },
+
+            playBicyclePedal(speedRatio = 0.6) {
+                if (!this.initialized || !this.ctx) return;
+                const now = this.ctx.currentTime;
+                const pitch = 780 + speedRatio * 340 + (Math.random() - 0.5) * 60;
+
+                const osc = this.ctx.createOscillator();
+                osc.type = 'triangle';
+                osc.frequency.setValueAtTime(pitch, now);
+                osc.frequency.exponentialRampToValueAtTime(pitch * 0.42, now + 0.038);
+
+                const gain = this.ctx.createGain();
+                gain.gain.setValueAtTime(0.08 + speedRatio * 0.07, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+
+                osc.connect(gain);
+                gain.connect(this.masterGain);
+                osc.start(now);
+                osc.stop(now + 0.045);
+            },
+
+            playBicycleDismount() {
+                if (!this.initialized || !this.ctx) return;
+                const now = this.ctx.currentTime;
+
+                const src = this.ctx.createBufferSource();
+                src.buffer = this.noiseBuffer;
+                const bp = this.ctx.createBiquadFilter();
+                bp.type = 'bandpass';
+                bp.frequency.setValueAtTime(920, now);
+                bp.frequency.exponentialRampToValueAtTime(320, now + 0.14);
+                bp.Q.value = 2.0;
+
+                const nGain = this.ctx.createGain();
+                nGain.gain.setValueAtTime(0.16, now);
+                nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+
+                src.connect(bp);
+                bp.connect(nGain);
+                nGain.connect(this.masterGain);
+                src.start(now, Math.random() * 1.5, 0.16);
+
+                const clank = this.ctx.createOscillator();
+                clank.type = 'square';
+                clank.frequency.setValueAtTime(260, now + 0.06);
+                clank.frequency.exponentialRampToValueAtTime(110, now + 0.16);
+
+                const cGain = this.ctx.createGain();
+                cGain.gain.setValueAtTime(0.11, now + 0.06);
+                cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+
+                clank.connect(cGain);
+                cGain.connect(this.masterGain);
+                clank.start(now + 0.06);
+                clank.stop(now + 0.18);
+            }
+        };
+
+        // --- 전역 변수 및 엔진 설정 ---
+        let scene, camera, renderer;
+        let tornadoParticles, particleGeometry, particleMaterial;
+        let dustParticles, dustGeometry;
+        let stormCloudCap, lightningLight;
+
+        // 시간 및 상태 관리
+        let clock = new THREE.Clock();
+        let elapsedTotal = 0;
+
+        // 자율 이동 & 성장형 토네이도 상태 (땅 크기에 맞춰 시작 위치/목표 반경 축소)
+        let tornadoPos = new THREE.Vector3(-45 * WORLD_SCALE, 0, -45 * WORLD_SCALE);
+        let tornadoVelocity = new THREE.Vector3(0, 0, 0);
+        let wanderTarget = new THREE.Vector3(20 * WORLD_SCALE, 0, 20 * WORLD_SCALE);
+        let nextWanderChange = 0;
+        let intensityScale = 0.65;
+        let currentTornadoSpeed = (12 + intensityScale * 4.5) * TORNADO_SCALE;
+
+        // 토네이도 파라미터 (TORNADO_SCALE = 0.24 적용)
+        const tornadoParams = {
+            baseHeight: 120 * TORNADO_SCALE,
+            currentHeight: 120 * TORNADO_SCALE,
+            baseRotSpeed: 1.5,
+            currentRotSpeed: 1.5,
+            baseUpdraft: 2.0 * TORNADO_SCALE,
+            currentUpdraft: 2.0 * TORNADO_SCALE,
+            baseWidthBottom: 12 * TORNADO_SCALE,
+            currentWidthBottom: 12 * TORNADO_SCALE,
+            baseWidthTop: 58 * TORNADO_SCALE,
+            currentWidthTop: 58 * TORNADO_SCALE,
+            baseDustRadius: 26 * TORNADO_SCALE,
+            currentDustRadius: 26 * TORNADO_SCALE
+        };
+
+        const PARTICLE_COUNT = 26000;
+        const DUST_COUNT = 3600;
+
+        // 플레이어 및 주민 물리 상수 (개별 오브젝트·캐릭터 크기 유지, 땅·울타리 경계 2배 축소)
+        const VILLAGER_RADIUS = 0.55 * WORLD_SCALE;
+        const VILLAGER_HEIGHT = 2.65 * WORLD_SCALE;
+        const SPRINT_SPEED = 19.5 * WORLD_SCALE;
+        const WALK_SPEED = 12.0 * WORLD_SCALE;
+        const BICYCLE_SPEED_MULT = 1.1; // 토네이도 속도의 1.1배
+        const FENCE_BOUNDARY = 222 * WORLD_SCALE * MAP_SCALE;       // 111 * WORLD_SCALE (2배 축소)
+        const MIN_SAFE_SPAWN_DIST = 145 * WORLD_SCALE * MAP_SCALE;  // 축소된 맵 비례 안전 부활 거리
+
+        function getBicycleMaxSpeed() {
+            return currentTornadoSpeed * BICYCLE_SPEED_MULT;
+        }
+
+        // 오브젝트 및 주민 리젠 지연 배율
+        const REGEN_DELAY_MULT = 6.2;
+        const BASE_OBJ_RESPAWN_MIN = 4.8;
+        const BASE_OBJ_RESPAWN_RANGE = 2.0;
+        const BICYCLE_RESPAWN_SPEED_MULT = 4.0;
+        const MAX_BICYCLES = 4;
+        const VILLAGER_RESPAWN_INTERVAL = 4.4 * REGEN_DELAY_MULT;
+
+        // 마을 구조물, 울타리, 자전거, 잔해, 낙뢰 및 주민 시스템
+        let destructibleObjects = [];
+        let staticFences = [];
+        let bicycles = [];
+        let activeBicycle = null;
+        let dismountCooldown = 0;
+        let ejectedDebrisList = [];
+        let lightningStrikes = [];
+        let nextLightningTimer = 2.2;
+        let villagers = [];
+        let activeVillager = null;
+        let villagerRespawnTimer = 0;
+
+        // 1인칭 전용 플레이어 바디 모델
+        let fpBodyRig = null;
+        let fpLeftShoulder, fpRightShoulder;
+        let fpLeftArmPivot, fpRightArmPivot;
+        let fpLeftForearmPivot, fpRightForearmPivot;
+        let fpLeftLegPivot, fpRightLegPivot;
+        let fpTorsoMesh;
+
+        // 사망 및 3초 전환 타이머 상태
+        let isPlayerDead = false;
+        let deathTimer = 0;
+        const RESPAWN_DELAY = 3.0;
+
+        // 영혼 비행(Soul Flight) 카메라 전환 상태
+        let isSoulFlying = false;
+        let soulFlightProgress = 0;
+        const SOUL_FLIGHT_DURATION = 2.4;
+        let soulStartPos = new THREE.Vector3();
+        let soulStartQuat = new THREE.Quaternion();
+        let soulTargetVillager = null;
+        let soulArcSide = 1;
+
+        // 1인칭 카메라, 입력 및 충돌 피드백 상태
+        const keys = {};
+        let camYaw = 0;
+        let camPitch = -0.02;
+        let isDraggingCamera = false;
+        let prevMouse = { x: 0, y: 0 };
+        let headBobPhase = 0;
+        let lastStepIndex = 0;
+        let lastPedalStepIndex = 0;
+        let panicLevel = 0;
+        let impactShakeIntensity = 0;
+        let impactTiltRoll = 0;
+
+        window.onload = function () {
+            initScene();
+            initFirstPersonBody();
+            initTornadoVortex();
+            initDustBowl();
+            initTownEnvironment();
+            spawnVillagers(22);
+            possessNextVillager(true);
+            spawnInitialBicycles();
+            setupInputListeners();
+            animate();
+        };
+
+        // --- 1. 씬, 조명, 렌더러 초기화 ---
+        function initScene() {
+            const container = document.getElementById('canvas-container');
+
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x070b12);
+            scene.fog = new THREE.FogExp2(0x0a101b, 0.0028 / WORLD_SCALE);
+
+            camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.015, 700);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 0.94;
+            container.appendChild(renderer.domElement);
+
+            const ambientLight = new THREE.AmbientLight(0x475569, 0.9);
+            scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0x94a3b8, 1.05);
+            dirLight.position.set(100 * WORLD_SCALE, 160 * WORLD_SCALE, -75 * WORLD_SCALE);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 2048;
+            dirLight.shadow.mapSize.height = 2048;
+            dirLight.shadow.camera.near = 2;
+            dirLight.shadow.camera.far = 450 * WORLD_SCALE;
+            const d = 135 * WORLD_SCALE;
+            dirLight.shadow.camera.left = -d;
+            dirLight.shadow.camera.right = d;
+            dirLight.shadow.camera.top = d;
+            dirLight.shadow.camera.bottom = -d;
+            scene.add(dirLight);
+
+            lightningLight = new THREE.PointLight(0xe0f2fe, 0, 600 * WORLD_SCALE);
+            lightningLight.position.set(0, 160 * TORNADO_SCALE, 0);
+            scene.add(lightningLight);
+        }
+
+        // --- 1-B. 1인칭 신체 리그(WORLD_SCALE 유지) ---
+        function initFirstPersonBody() {
+            fpBodyRig = new THREE.Group();
+            fpBodyRig.scale.setScalar(WORLD_SCALE);
+
+            const shirtMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.72 });
+            const skinMat = new THREE.MeshStandardMaterial({ color: 0xfcd5b5, roughness: 0.58 });
+            const pantsMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.82 });
+            const shoeMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9 });
+
+            fpTorsoMesh = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.24, 0.21, 0.72, 14),
+                shirtMat
+            );
+            fpTorsoMesh.scale.set(1.22, 1.0, 0.78);
+            fpTorsoMesh.position.set(0, -0.46, 0.04);
+            fpTorsoMesh.castShadow = true;
+            fpTorsoMesh.receiveShadow = true;
+            fpBodyRig.add(fpTorsoMesh);
+
+            const shoulderGeo = new THREE.SphereGeometry(0.115, 14, 14);
+            fpLeftShoulder = new THREE.Mesh(shoulderGeo, shirtMat);
+            fpLeftShoulder.position.set(-0.29, -0.16, -0.04);
+            fpLeftShoulder.scale.set(1.15, 0.95, 1.05);
+            fpBodyRig.add(fpLeftShoulder);
+
+            fpRightShoulder = new THREE.Mesh(shoulderGeo, shirtMat);
+            fpRightShoulder.position.set(0.29, -0.16, -0.04);
+            fpRightShoulder.scale.set(1.15, 0.95, 1.05);
+            fpBodyRig.add(fpRightShoulder);
+
+            function createArmAssembly(side) {
+                const armPivot = new THREE.Group();
+                armPivot.position.set(side * 0.30, -0.17, -0.05);
+
+                const upperArm = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.072, 0.062, 0.28, 12),
+                    shirtMat
+                );
+                upperArm.position.set(0, -0.13, 0);
+                upperArm.castShadow = true;
+                armPivot.add(upperArm);
+
+                const forearmPivot = new THREE.Group();
+                forearmPivot.position.set(0, -0.26, 0);
+
+                const elbow = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 10), skinMat);
+                forearmPivot.add(elbow);
+
+                const forearm = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.056, 0.046, 0.26, 12),
+                    skinMat
+                );
+                forearm.position.set(0, -0.13, 0);
+                forearm.castShadow = true;
+                forearmPivot.add(forearm);
+
+                const handGroup = new THREE.Group();
+                handGroup.position.set(0, -0.28, 0.01);
+
+                const palm = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.078, 0.098, 0.04),
+                    skinMat
+                );
+                palm.castShadow = true;
+                handGroup.add(palm);
+
+                const thumb = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.025, 0.054, 0.025),
+                    skinMat
+                );
+                thumb.position.set(-side * 0.044, 0.01, 0.018);
+                thumb.rotation.z = side * 0.45;
+                handGroup.add(thumb);
+
+                const fingers = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.074, 0.058, 0.032),
+                    skinMat
+                );
+                fingers.position.set(0, -0.07, 0.008);
+                fingers.rotation.x = -0.22;
+                handGroup.add(fingers);
+
+                forearmPivot.add(handGroup);
+                armPivot.add(forearmPivot);
+
+                return { armPivot, forearmPivot };
+            }
+
+            const leftArm = createArmAssembly(-1);
+            fpLeftArmPivot = leftArm.armPivot;
+            fpLeftForearmPivot = leftArm.forearmPivot;
+            fpBodyRig.add(fpLeftArmPivot);
+
+            const rightArm = createArmAssembly(1);
+            fpRightArmPivot = rightArm.armPivot;
+            fpRightForearmPivot = rightArm.forearmPivot;
+            fpBodyRig.add(fpRightArmPivot);
+
+            function createLegAssembly(side) {
+                const legPivot = new THREE.Group();
+                legPivot.position.set(side * 0.13, -0.80, 0.04);
+
+                const leg = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.095, 0.075, 0.78, 12),
+                    pantsMat
+                );
+                leg.position.set(0, -0.39, 0);
+                leg.castShadow = true;
+                legPivot.add(leg);
+
+                const shoe = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.11, 0.08, 0.22),
+                    shoeMat
+                );
+                shoe.position.set(0, -0.78, -0.04);
+                legPivot.add(shoe);
+
+                return legPivot;
+            }
+
+            fpLeftLegPivot = createLegAssembly(-1);
+            fpRightLegPivot = createLegAssembly(1);
+            fpBodyRig.add(fpLeftLegPivot);
+            fpBodyRig.add(fpRightLegPivot);
+
+            scene.add(fpBodyRig);
+        }
+
+        // --- 2. 토네이도 소용돌이 및 지면 먼지 생성 (TORNADO_SCALE = 0.24 적용) ---
+        function getRadiusAtHeight(y) {
+            const hRatio = Math.min(1, Math.max(0, y / tornadoParams.currentHeight));
+            const curve = Math.pow(hRatio, 1.35);
+            return tornadoParams.currentWidthBottom + (tornadoParams.currentWidthTop - tornadoParams.currentWidthBottom) * curve;
+        }
+
+        function initTornadoVortex() {
+            particleGeometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const colors = new Float32Array(PARTICLE_COUNT * 3);
+            const customData = new Float32Array(PARTICLE_COUNT * 4);
+
+            const colorBase = new THREE.Color(0x64748b);
+            const colorTop = new THREE.Color(0x070b12);
+            const colorCore = new THREE.Color(0xcbd5e1);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const hNorm = Math.pow(Math.random(), 0.85);
+                const y = hNorm * tornadoParams.currentHeight;
+                const angle = Math.random() * Math.PI * 2;
+                const radius = getRadiusAtHeight(y);
+                const rFactor = 0.28 + Math.random() * 0.82;
+
+                positions[i * 3] = Math.cos(angle) * radius * rFactor;
+                positions[i * 3 + 1] = y;
+                positions[i * 3 + 2] = Math.sin(angle) * radius * rFactor;
+
+                let pColor = colorBase.clone().lerp(colorTop, hNorm);
+                if (rFactor < 0.48) pColor.lerp(colorCore, 0.38);
+
+                const topFade = hNorm > 0.72 ? Math.max(0.02, 1.0 - (hNorm - 0.72) / 0.28) : 1.0;
+                colors[i * 3] = pColor.r * topFade;
+                colors[i * 3 + 1] = pColor.g * topFade;
+                colors[i * 3 + 2] = pColor.b * topFade;
+
+                customData[i * 4] = hNorm;
+                customData[i * 4 + 1] = angle;
+                customData[i * 4 + 2] = rFactor;
+                customData[i * 4 + 3] = 0.75 + Math.random() * 0.55;
+            }
+
+            particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            particleGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            particleGeometry.setAttribute('customData', new THREE.BufferAttribute(customData, 4));
+
+            const canvas = document.createElement('canvas');
+            canvas.width = 32;
+            canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+            grad.addColorStop(0, 'rgba(255,255,255,0.9)');
+            grad.addColorStop(0.4, 'rgba(203,213,225,0.35)');
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 32, 32);
+
+            const pTexture = new THREE.CanvasTexture(canvas);
+
+            particleMaterial = new THREE.PointsMaterial({
+                size: 3.6 * TORNADO_SCALE,
+                vertexColors: true,
+                map: pTexture,
+                transparent: true,
+                opacity: 0.68,
+                depthWrite: false
+            });
+
+            tornadoParticles = new THREE.Points(particleGeometry, particleMaterial);
+            scene.add(tornadoParticles);
+        }
+
+        function initDustBowl() {
+            dustGeometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(DUST_COUNT * 3);
+            const customData = new Float32Array(DUST_COUNT * 3);
+
+            for (let i = 0; i < DUST_COUNT; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const rRatio = Math.random();
+                const r = rRatio * tornadoParams.currentDustRadius;
+
+                positions[i * 3] = Math.cos(angle) * r;
+                positions[i * 3 + 1] = Math.random() * 7 * TORNADO_SCALE;
+                positions[i * 3 + 2] = Math.sin(angle) * r;
+
+                customData[i * 3] = angle;
+                customData[i * 3 + 1] = rRatio;
+                customData[i * 3 + 2] = 0.6 + Math.random() * 1.4;
+            }
+
+            dustGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            dustGeometry.setAttribute('customData', new THREE.BufferAttribute(customData, 3));
+
+            const dustMat = new THREE.PointsMaterial({
+                size: 5.5 * TORNADO_SCALE,
+                color: 0x475569,
+                transparent: true,
+                opacity: 0.36,
+                depthWrite: false
+            });
+
+            dustParticles = new THREE.Points(dustGeometry, dustMat);
+            scene.add(dustParticles);
+        }
+
+        // --- 3. 3D 마을 환경 (땅 크기 2배 축소, 오브젝트 개별 크기 WORLD_SCALE 유지) ---
+        function initTownEnvironment() {
+            const groundGeo = new THREE.PlaneGeometry(1400 * WORLD_SCALE * MAP_SCALE, 1400 * WORLD_SCALE * MAP_SCALE);
+            const groundMat = new THREE.MeshStandardMaterial({
+                color: 0x16221b,
+                roughness: 0.95,
+                metalness: 0.02
+            });
+            const ground = new THREE.Mesh(groundGeo, groundMat);
+            ground.rotation.x = -Math.PI / 2;
+            ground.receiveShadow = true;
+            scene.add(ground);
+
+            const roadMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.9 });
+            const roadOffsets = [-37.5 * WORLD_SCALE, 0, 37.5 * WORLD_SCALE];
+            const roadLen = 216 * WORLD_SCALE;
+            const roadWidth = 10.5 * WORLD_SCALE;
+
+            roadOffsets.forEach(offset => {
+                const roadH = new THREE.Mesh(new THREE.PlaneGeometry(roadLen, roadWidth), roadMat);
+                roadH.rotation.x = -Math.PI / 2;
+                roadH.position.set(0, 0.008, offset);
+                roadH.receiveShadow = true;
+                scene.add(roadH);
+
+                const roadV = new THREE.Mesh(new THREE.PlaneGeometry(roadWidth, roadLen), roadMat);
+                roadV.rotation.x = -Math.PI / 2;
+                roadV.position.set(offset, 0.008, 0);
+                roadV.receiveShadow = true;
+                scene.add(roadV);
+            });
+
+            stormCloudCap = new THREE.Group();
+            const cloudCanvas = document.createElement('canvas');
+            cloudCanvas.width = 256;
+            cloudCanvas.height = 256;
+            const cCtx = cloudCanvas.getContext('2d');
+            const cGrad = cCtx.createRadialGradient(128, 128, 10, 128, 128, 126);
+            cGrad.addColorStop(0, 'rgba(10, 15, 24, 0.72)');
+            cGrad.addColorStop(0.45, 'rgba(8, 13, 21, 0.35)');
+            cGrad.addColorStop(0.8, 'rgba(7, 11, 18, 0.08)');
+            cGrad.addColorStop(1, 'rgba(7, 11, 18, 0.0)');
+            cCtx.fillStyle = cGrad;
+            cCtx.fillRect(0, 0, 256, 256);
+            const organicCloudTex = new THREE.CanvasTexture(cloudCanvas);
+
+            const cloudPuffs = [
+                { x: 0, y: 36 * TORNADO_SCALE, z: 0, size: 580 * TORNADO_SCALE, opacity: 0.78 },
+                { x: -65 * TORNADO_SCALE, y: 44 * TORNADO_SCALE, z: 45 * TORNADO_SCALE, size: 480 * TORNADO_SCALE, opacity: 0.55 },
+                { x: 75 * TORNADO_SCALE, y: 48 * TORNADO_SCALE, z: -50 * TORNADO_SCALE, size: 500 * TORNADO_SCALE, opacity: 0.55 },
+                { x: 35 * TORNADO_SCALE, y: 55 * TORNADO_SCALE, z: 70 * TORNADO_SCALE, size: 540 * TORNADO_SCALE, opacity: 0.45 }
+            ];
+            cloudPuffs.forEach(p => {
+                const plane = new THREE.Mesh(
+                    new THREE.PlaneGeometry(p.size, p.size),
+                    new THREE.MeshBasicMaterial({
+                        map: organicCloudTex,
+                        transparent: true,
+                        opacity: p.opacity,
+                        depthWrite: false,
+                        side: THREE.DoubleSide,
+                        fog: true
+                    })
+                );
+                plane.rotation.x = Math.PI / 2;
+                plane.position.set(p.x, p.y, p.z);
+                stormCloudCap.add(plane);
+            });
+            stormCloudCap.position.y = tornadoParams.currentHeight;
+            scene.add(stormCloudCap);
+
+            const blocks = [-57.5 * WORLD_SCALE, -19 * WORLD_SCALE, 19 * WORLD_SCALE, 57.5 * WORLD_SCALE];
+            blocks.forEach(bx => {
+                blocks.forEach(bz => {
+                    const houseCount = 1;
+                    for (let h = 0; h < houseCount; h++) {
+                        const hx = bx + (Math.random() - 0.5) * 14 * WORLD_SCALE;
+                        const hz = bz + (Math.random() - 0.5) * 14 * WORLD_SCALE;
+                        spawnDestructible('house', hx, hz);
+                    }
+                    for (let t = 0; t < 2; t++) {
+                        const tx = bx + (Math.random() - 0.5) * 21 * WORLD_SCALE;
+                        const tz = bz + (Math.random() - 0.5) * 21 * WORLD_SCALE;
+                        spawnDestructible('tree', tx, tz);
+                    }
+                });
+            });
+
+            for (let i = 0; i < 24; i++) {
+                const angle = (Math.PI * 2 * i) / 24 + (Math.random() - 0.5) * 0.15;
+                const dist = (i < 16 ? (82 + Math.random() * 18) : (120 + Math.random() * 45)) * WORLD_SCALE;
+                const tx = Math.cos(angle) * dist;
+                const tz = Math.sin(angle) * dist;
+                const nearRoad = roadOffsets.some(r => Math.abs(tx - r) < 8 * WORLD_SCALE || Math.abs(tz - r) < 8 * WORLD_SCALE);
+                if (!nearRoad) {
+                    spawnDestructible('tree', tx, tz);
+                }
+            }
+
+            for (let c = 0; c < 10; c++) {
+                const onHorizontal = Math.random() > 0.5;
+                const lane = roadOffsets[Math.floor(Math.random() * roadOffsets.length)];
+                const posAlong = (Math.random() - 0.5) * 165 * WORLD_SCALE;
+                const laneOffset = (Math.random() > 0.5 ? 2.3 : -2.3) * WORLD_SCALE;
+                if (onHorizontal) {
+                    spawnDestructible('car', posAlong, lane + laneOffset, Math.PI / 2);
+                } else {
+                    spawnDestructible('car', lane + laneOffset, posAlong, 0);
+                }
+            }
+
+            initOuterWoodenFence();
+        }
+
+        // --- 3-A. 축소된 땅 경계에 맞춘 마을 외곽 나무 울타리 ---
+        function createWoodenFenceSegment(x1, z1, x2, z2) {
+            const dx = x2 - x1;
+            const dz = z2 - z1;
+            const length = Math.sqrt(dx * dx + dz * dz);
+            if (length < 0.1) return;
+
+            const midX = (x1 + x2) * 0.5;
+            const midZ = (z1 + z2) * 0.5;
+            const rotY = Math.atan2(dx, dz);
+
+            const fenceGroup = new THREE.Group();
+            const postMat = new THREE.MeshStandardMaterial({ color: 0x4a2c16, roughness: 0.9 });
+            const plankMat = new THREE.MeshStandardMaterial({ color: 0x6b4226, roughness: 0.86 });
+
+            const visualFenceHeight = 2.15 * WORLD_SCALE;
+            const halfLen = length * 0.5;
+
+            const railHeights = [0.55 * WORLD_SCALE, 1.25 * WORLD_SCALE, 1.95 * WORLD_SCALE];
+            railHeights.forEach(ry => {
+                const rail = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.18 * WORLD_SCALE, 0.24 * WORLD_SCALE, length),
+                    plankMat
+                );
+                rail.position.set(0, ry, 0);
+                rail.castShadow = true;
+                rail.receiveShadow = true;
+                fenceGroup.add(rail);
+            });
+
+            const postSpacing = 2.6 * WORLD_SCALE;
+            const postCount = Math.max(2, Math.floor(length / postSpacing) + 1);
+            for (let i = 0; i < postCount; i++) {
+                const t = i / (postCount - 1);
+                const localZ = -halfLen + t * length;
+
+                const post = new THREE.Mesh(
+                    new THREE.BoxGeometry(0.24 * WORLD_SCALE, visualFenceHeight + 0.15 * WORLD_SCALE, 0.24 * WORLD_SCALE),
+                    postMat
+                );
+                post.position.set(0, (visualFenceHeight + 0.15 * WORLD_SCALE) * 0.5, localZ);
+                post.castShadow = true;
+                post.receiveShadow = true;
+                fenceGroup.add(post);
+            }
+
+            fenceGroup.position.set(midX, 0, midZ);
+            fenceGroup.rotation.y = rotY;
+            scene.add(fenceGroup);
+
+            staticFences.push({
+                mesh: fenceGroup,
+                x: midX,
+                z: midZ,
+                rotY: rotY,
+                halfW: 0.35 * WORLD_SCALE,
+                halfD: halfLen + 0.15 * WORLD_SCALE,
+                collisionHeight: 4.5 * WORLD_SCALE
+            });
+        }
+
+        function initOuterWoodenFence() {
+            const b = FENCE_BOUNDARY;
+            createWoodenFenceSegment(-b, -b, b, -b);
+            createWoodenFenceSegment(-b, b, b, b);
+            createWoodenFenceSegment(-b, -b, -b, b);
+            createWoodenFenceSegment(b, -b, b, b);
+        }
+
+        // --- 3-B. 집이 부서져 날아간 자리에 남는 평평한 나무색 바닥 모양 자국 ---
+        function createHouseFlatWoodFootprint(x, z, rotY) {
+            const flatWoodMat = new THREE.MeshStandardMaterial({
+                color: 0x8b5a2b,
+                roughness: 0.94,
+                metalness: 0.01
+            });
+
+            const footprintMesh = new THREE.Mesh(
+                new THREE.PlaneGeometry(7.5 * WORLD_SCALE, 7.5 * WORLD_SCALE),
+                flatWoodMat
+            );
+            footprintMesh.rotation.x = -Math.PI / 2;
+            footprintMesh.rotation.z = -rotY;
+            footprintMesh.position.set(x, 0.01, z);
+            footprintMesh.receiveShadow = true;
+            footprintMesh.visible = false;
+            scene.add(footprintMesh);
+
+            return footprintMesh;
+        }
+
+        function spawnDestructible(type, x, z, rotY = Math.random() * Math.PI * 2) {
+            const group = new THREE.Group();
+            let mass = 1.0;
+            let footprintMesh = null;
+            let collider = {
+                shape: 'box',
+                halfW: 3.75 * WORLD_SCALE,
+                halfD: 3.75 * WORLD_SCALE,
+                radius: 4.5 * WORLD_SCALE,
+                height: 8.8 * WORLD_SCALE,
+                airRadius: 4.8 * WORLD_SCALE
+            };
+
+            if (type === 'house') {
+                const wallColors = [0x94a3b8, 0xbdb5a8, 0x8d99ae, 0xa8a29e];
+                const roofColors = [0x475569, 0x7c2d12, 0x334155];
+                const walls = new THREE.Mesh(
+                    new THREE.BoxGeometry(7.5, 5.2, 7.5),
+                    new THREE.MeshStandardMaterial({ color: wallColors[Math.floor(Math.random() * wallColors.length)], roughness: 0.85 })
+                );
+                walls.position.y = 2.6;
+                walls.castShadow = true;
+                walls.receiveShadow = true;
+                group.add(walls);
+
+                const roof = new THREE.Mesh(
+                    new THREE.ConeGeometry(6.3, 3.6, 4),
+                    new THREE.MeshStandardMaterial({ color: roofColors[Math.floor(Math.random() * roofColors.length)], roughness: 0.9 })
+                );
+                roof.position.y = 7.0;
+                roof.rotation.y = Math.PI / 4;
+                roof.castShadow = true;
+                group.add(roof);
+
+                mass = 1.6;
+                collider = {
+                    shape: 'box',
+                    halfW: 3.75 * WORLD_SCALE,
+                    halfD: 3.75 * WORLD_SCALE,
+                    radius: 5.2 * WORLD_SCALE,
+                    height: 8.8 * WORLD_SCALE,
+                    airRadius: 5.0 * WORLD_SCALE
+                };
+                footprintMesh = createHouseFlatWoodFootprint(x, z, rotY);
+            } else if (type === 'tree') {
+                const trunk = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.4, 0.65, 4.2, 6),
+                    new THREE.MeshStandardMaterial({ color: 0x451a03 })
+                );
+                trunk.position.y = 2.1;
+                trunk.castShadow = true;
+                group.add(trunk);
+
+                const foliage = new THREE.Mesh(
+                    new THREE.DodecahedronGeometry(3.0),
+                    new THREE.MeshStandardMaterial({ color: 0x1e3f20, roughness: 0.9 })
+                );
+                foliage.position.y = 5.2;
+                foliage.castShadow = true;
+                group.add(foliage);
+
+                mass = 0.85;
+                collider = {
+                    shape: 'cylinder',
+                    halfW: 0.72 * WORLD_SCALE,
+                    halfD: 0.72 * WORLD_SCALE,
+                    radius: 0.72 * WORLD_SCALE,
+                    height: 7.5 * WORLD_SCALE,
+                    airRadius: 2.6 * WORLD_SCALE
+                };
+            } else if (type === 'car') {
+                const carColors = [0x475569, 0x1d4ed8, 0x991b1b, 0xd97706, 0xe2e8f0];
+                const body = new THREE.Mesh(
+                    new THREE.BoxGeometry(2.4, 1.3, 4.8),
+                    new THREE.MeshStandardMaterial({ color: carColors[Math.floor(Math.random() * carColors.length)], metalness: 0.4, roughness: 0.35 })
+                );
+                body.position.y = 0.95;
+                body.castShadow = true;
+                group.add(body);
+
+                const cabin = new THREE.Mesh(
+                    new THREE.BoxGeometry(2.0, 0.9, 2.5),
+                    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.2 })
+                );
+                cabin.position.set(0, 1.95, -0.2);
+                group.add(cabin);
+
+                mass = 1.1;
+                collider = {
+                    shape: 'box',
+                    halfW: 1.2 * WORLD_SCALE,
+                    halfD: 2.4 * WORLD_SCALE,
+                    radius: 2.6 * WORLD_SCALE,
+                    height: 2.35 * WORLD_SCALE,
+                    airRadius: 2.5 * WORLD_SCALE
+                };
+            }
+
+            group.scale.setScalar(WORLD_SCALE);
+            group.position.set(x, 0, z);
+            group.rotation.y = rotY;
+            scene.add(group);
+
+            destructibleObjects.push({
+                type: type,
+                mesh: group,
+                footprintMesh: footprintMesh,
+                originX: x,
+                originZ: z,
+                originRotY: rotY,
+                mass: mass,
+                collider: collider,
+                velocity: new THREE.Vector3(),
+                rotVelocity: new THREE.Vector3((Math.random() - 0.5) * 4.5, (Math.random() - 0.5) * 4.5, (Math.random() - 0.5) * 4.5),
+                isAirborne: false,
+                vortexAngle: Math.random() * Math.PI * 2,
+                vortexRadiusRatio: 0.65 + Math.random() * 0.45,
+                swallowTimer: 0,
+                hasEjectedDebris: false,
+                isDestroyed: false,
+                respawnTimer: 0
+            });
+        }
+
+        // --- 3-C. 탑승 가능한 자전거 생성 시스템 (최고 속도 = 토네이도 속도의 1.1배) ---
+        function createBicycleMesh() {
+            const group = new THREE.Group();
+
+            const frameColors = [0xdc2626, 0x0284c7, 0xeab308, 0x16a34a, 0xf97316];
+            const frameColor = frameColors[Math.floor(Math.random() * frameColors.length)];
+            const frameMat = new THREE.MeshStandardMaterial({ color: frameColor, metalness: 0.55, roughness: 0.3 });
+            const chromeMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.8, roughness: 0.25 });
+            const tireMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9 });
+            const seatMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+
+            function buildWheel(zPos) {
+                const wheelPivot = new THREE.Group();
+                wheelPivot.position.set(0, 0.42, zPos);
+
+                const tire = new THREE.Mesh(
+                    new THREE.TorusGeometry(0.40, 0.045, 10, 24),
+                    tireMat
+                );
+                tire.rotation.y = Math.PI / 2;
+                tire.castShadow = true;
+                wheelPivot.add(tire);
+
+                const rim = new THREE.Mesh(
+                    new THREE.TorusGeometry(0.35, 0.018, 8, 24),
+                    chromeMat
+                );
+                rim.rotation.y = Math.PI / 2;
+                wheelPivot.add(rim);
+
+                for (let s = 0; s < 4; s++) {
+                    const spoke = new THREE.Mesh(
+                        new THREE.CylinderGeometry(0.01, 0.01, 0.72, 6),
+                        chromeMat
+                    );
+                    spoke.rotation.x = (Math.PI / 4) * s;
+                    wheelPivot.add(spoke);
+                }
+                return wheelPivot;
+            }
+
+            const frontWheel = buildWheel(-0.68);
+            const rearWheel = buildWheel(0.68);
+            group.add(frontWheel);
+            group.add(rearWheel);
+
+            const seatTube = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.68, 8), frameMat);
+            seatTube.position.set(0, 0.72, 0.14);
+            seatTube.rotation.x = -0.22;
+            seatTube.castShadow = true;
+            group.add(seatTube);
+
+            const topTube = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.66, 8), frameMat);
+            topTube.position.set(0, 0.94, -0.12);
+            topTube.rotation.x = Math.PI / 2 + 0.08;
+            topTube.castShadow = true;
+            group.add(topTube);
+
+            const downTube = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.78, 8), frameMat);
+            downTube.position.set(0, 0.66, -0.22);
+            downTube.rotation.x = 0.85;
+            downTube.castShadow = true;
+            group.add(downTube);
+
+            const chainStay = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.62, 8), frameMat);
+            chainStay.position.set(0, 0.42, 0.38);
+            chainStay.rotation.x = Math.PI / 2;
+            group.add(chainStay);
+
+            const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.07, 0.28), seatMat);
+            saddle.position.set(0, 1.08, 0.22);
+            saddle.castShadow = true;
+            group.add(saddle);
+
+            const handlebarPivot = new THREE.Group();
+            handlebarPivot.position.set(0, 1.02, -0.44);
+
+            const forkTube = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.80, 8), frameMat);
+            forkTube.position.set(0, -0.25, -0.11);
+            forkTube.rotation.x = 0.28;
+            handlebarPivot.add(forkTube);
+
+            const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.26, 8), chromeMat);
+            stem.position.set(0, 0.14, 0.02);
+            handlebarPivot.add(stem);
+
+            const crossBar = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.64, 8), chromeMat);
+            crossBar.rotation.z = Math.PI / 2;
+            crossBar.position.set(0, 0.26, 0.05);
+            crossBar.castShadow = true;
+            handlebarPivot.add(crossBar);
+
+            const leftGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.14, 8), seatMat);
+            leftGrip.rotation.z = Math.PI / 2;
+            leftGrip.position.set(-0.27, 0.26, 0.05);
+            handlebarPivot.add(leftGrip);
+
+            const rightGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.14, 8), seatMat);
+            rightGrip.rotation.z = Math.PI / 2;
+            rightGrip.position.set(0.27, 0.26, 0.05);
+            handlebarPivot.add(rightGrip);
+
+            group.add(handlebarPivot);
+
+            const crankPivot = new THREE.Group();
+            crankPivot.position.set(0, 0.42, -0.02);
+
+            const chainRing = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.022, 16), chromeMat);
+            chainRing.rotation.z = Math.PI / 2;
+            chainRing.position.set(0.07, 0, 0);
+            crankPivot.add(chainRing);
+
+            const leftCrankArm = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.19, 0.032), chromeMat);
+            leftCrankArm.position.set(-0.10, -0.085, 0);
+            crankPivot.add(leftCrankArm);
+
+            const leftPedal = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.034, 0.10), seatMat);
+            leftPedal.position.set(-0.16, -0.17, 0);
+            crankPivot.add(leftPedal);
+
+            const rightCrankArm = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.19, 0.032), chromeMat);
+            rightCrankArm.position.set(0.10, 0.085, 0);
+            crankPivot.add(rightCrankArm);
+
+            const rightPedal = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.034, 0.10), seatMat);
+            rightPedal.position.set(0.16, 0.17, 0);
+            crankPivot.add(rightPedal);
+
+            group.add(crankPivot);
+
+            group.scale.setScalar(WORLD_SCALE);
+
+            return {
+                group,
+                frameColor,
+                frontWheel,
+                rearWheel,
+                handlebarPivot,
+                crankPivot,
+                leftPedal,
+                rightPedal
+            };
+        }
+
+        function findSafeBicycleSpot(preferredPos = null, searchRadius = 12 * WORLD_SCALE) {
+            for (let attempt = 0; attempt < 40; attempt++) {
+                let x, z;
+                if (preferredPos && attempt < 25) {
+                    const ang = Math.random() * Math.PI * 2;
+                    const r = (attempt < 8 ? 0.25 : 1.0) * Math.random() * searchRadius;
+                    x = preferredPos.x + Math.cos(ang) * r;
+                    z = preferredPos.z + Math.sin(ang) * r;
+                } else {
+                    const limit = FENCE_BOUNDARY - 8 * WORLD_SCALE;
+                    x = (Math.random() - 0.5) * 2 * limit;
+                    z = (Math.random() - 0.5) * 2 * limit;
+                }
+
+                const maxBound = FENCE_BOUNDARY - 4 * WORLD_SCALE;
+                x = Math.max(-maxBound, Math.min(maxBound, x));
+                z = Math.max(-maxBound, Math.min(maxBound, z));
+
+                let blocked = false;
+                for (let i = 0; i < destructibleObjects.length; i++) {
+                    const obj = destructibleObjects[i];
+                    if (obj.isDestroyed || obj.isAirborne) continue;
+                    const dx = x - obj.mesh.position.x;
+                    const dz = z - obj.mesh.position.z;
+                    const safeDist = obj.collider.radius + 1.4 * WORLD_SCALE;
+                    if (dx * dx + dz * dz < safeDist * safeDist) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked) continue;
+
+                for (let b = 0; b < bicycles.length; b++) {
+                    const other = bicycles[b];
+                    const dx = x - other.group.position.x;
+                    const dz = z - other.group.position.z;
+                    if (dx * dx + dz * dz < (6 * WORLD_SCALE) ** 2) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) {
+                    return { x, z };
+                }
+            }
+            return {
+                x: (Math.random() - 0.5) * (FENCE_BOUNDARY * 1.4),
+                z: (Math.random() - 0.5) * (FENCE_BOUNDARY * 1.4)
+            };
+        }
+
+        function addBicycleInstance(x, z, rotY) {
+            if (bicycles.length >= MAX_BICYCLES) return;
+
+            const parts = createBicycleMesh();
+            parts.group.position.set(x, 0, z);
+            parts.group.rotation.y = rotY;
+            scene.add(parts.group);
+
+            bicycles.push({
+                ...parts,
+                yaw: rotY,
+                speed: 0,
+                pedalPhase: Math.random() * Math.PI * 2,
+                steerAngle: 0,
+                isRidden: false,
+                isAirborne: false,
+                isDestroyed: false,
+                respawnTimer: 0,
+                swallowTimer: 0,
+                hasEjectedDebris: false,
+                vortexAngle: Math.random() * Math.PI * 2,
+                vortexRadiusRatio: 0.55 + Math.random() * 0.45,
+                velocity: new THREE.Vector3(),
+                rotVelocity: new THREE.Vector3((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6),
+                originX: x,
+                originZ: z,
+                originRotY: rotY
+            });
+        }
+
+        function spawnInitialBicycles() {
+            if (activeVillager) {
+                const pPos = activeVillager.mesh.position;
+                const toTornado = new THREE.Vector3(tornadoPos.x - pPos.x, 0, tornadoPos.z - pPos.z);
+                const totalDist = toTornado.length();
+                const dirToTornado = totalDist > 0.001 ? toTornado.clone().normalize() : new THREE.Vector3(0, 0, -1);
+
+                const idealDistFromPlayer = Math.min(totalDist * 0.42, 20 * WORLD_SCALE);
+                const sideDir = new THREE.Vector3(-dirToTornado.z, 0, dirToTornado.x);
+                const lateralJitter = (Math.random() > 0.5 ? 1 : -1) * (3 + Math.random() * 3) * WORLD_SCALE;
+
+                const targetClosePos = new THREE.Vector3()
+                    .copy(pPos)
+                    .addScaledVector(dirToTornado, idealDistFromPlayer)
+                    .addScaledVector(sideDir, lateralJitter);
+
+                const safeClose = findSafeBicycleSpot(targetClosePos, 5 * WORLD_SCALE);
+                const escapeYaw = Math.atan2(-dirToTornado.x, -dirToTornado.z) + (Math.random() - 0.5) * 0.5;
+                addBicycleInstance(safeClose.x, safeClose.z, escapeYaw);
+            }
+
+            while (bicycles.length < MAX_BICYCLES) {
+                const randomSpot = findSafeBicycleSpot(null);
+                addBicycleInstance(randomSpot.x, randomSpot.z, Math.random() * Math.PI * 2);
+            }
+        }
+
+        function mountBicycle(bike) {
+            if (!activeVillager || isPlayerDead || isSoulFlying || activeBicycle || bike.isDestroyed || bike.isAirborne) return;
+            activeBicycle = bike;
+            bike.isRidden = true;
+            bike.isAirborne = false;
+            bike.swallowTimer = 0;
+            bike.velocity.set(0, 0, 0);
+            bike.group.rotation.x = 0;
+            bike.group.rotation.z = 0;
+
+            camYaw = bike.yaw;
+            activeVillager.isGrounded = true;
+            activeVillager.velocity.set(0, 0, 0);
+            lastPedalStepIndex = Math.floor(bike.pedalPhase / Math.PI);
+
+            SoundEngine.playBicycleMount();
+        }
+
+        function dismountBicycle() {
+            if (!activeBicycle) return;
+            const bike = activeBicycle;
+            bike.isRidden = false;
+            bike.speed = 0;
+            bike.steerAngle = 0;
+            bike.handlebarPivot.rotation.y = 0;
+
+            if (activeVillager && !bike.isAirborne && !bike.isDestroyed) {
+                const leftOffset = new THREE.Vector3(-Math.cos(bike.yaw), 0, Math.sin(bike.yaw)).multiplyScalar(1.05 * WORLD_SCALE);
+                activeVillager.mesh.position.set(
+                    bike.group.position.x + leftOffset.x,
+                    0,
+                    bike.group.position.z + leftOffset.z
+                );
+                activeVillager.velocity.set(0, 0, 0);
+                activeVillager.isGrounded = true;
+            }
+
+            if (fpLeftLegPivot && fpRightLegPivot) {
+                fpLeftLegPivot.position.set(-0.13, -0.80, 0.04);
+                fpRightLegPivot.position.set(0.13, -0.80, 0.04);
+                fpLeftLegPivot.rotation.set(0, 0, 0);
+                fpRightLegPivot.rotation.set(0, 0, 0);
+            }
+
+            activeBicycle = null;
+            dismountCooldown = 1.2;
+
+            SoundEngine.playBicycleDismount();
+        }
+
+        // --- 3-D. 메모리 해제 헬퍼 및 파쇄 잔해·래그돌 사체 방출 ---
+        function disposeObject3D(root) {
+            root.traverse(child => {
+                if (child.isMesh) {
+                    if (child.geometry) child.geometry.dispose();
+                    if (child.material) {
+                        if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+                        else child.material.dispose();
+                    }
+                }
+            });
+        }
+
+        function spawnEjectedDebris(sourceType, ejectOrigin, extraData = {}) {
+            const pieces = [];
+
+            if (sourceType !== 'villager') {
+                const listenerPos = activeVillager ? activeVillager.mesh.position : camera.position;
+                const distToListener = listenerPos.distanceTo(ejectOrigin);
+                SoundEngine.playObjectBreak(sourceType, distToListener);
+            }
+
+            if (sourceType === 'tree') {
+                const segmentCount = 3 + Math.floor(Math.random() * 2);
+                const trunkMat = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.92 });
+                const cutWoodMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.85 });
+
+                for (let s = 0; s < segmentCount; s++) {
+                    const segGroup = new THREE.Group();
+                    const segLen = (4.2 / segmentCount) * (0.85 + Math.random() * 0.3);
+                    const trunkPiece = new THREE.Mesh(
+                        new THREE.CylinderGeometry(0.36, 0.54, segLen, 6),
+                        [trunkMat, cutWoodMat, cutWoodMat]
+                    );
+                    trunkPiece.castShadow = true;
+                    segGroup.add(trunkPiece);
+
+                    const bareBranchCount = 1 + Math.floor(Math.random() * 2);
+                    for (let b = 0; b < bareBranchCount; b++) {
+                        const branch = new THREE.Mesh(
+                            new THREE.CylinderGeometry(0.06, 0.14, 1.25, 5),
+                            trunkMat
+                        );
+                        branch.position.set((b === 0 ? 1 : -1) * 0.28, 0.15, 0);
+                        branch.rotation.z = (b === 0 ? -1 : 1) * 0.85;
+                        segGroup.add(branch);
+                    }
+
+                    if (s === 0 && Math.random() > 0.3) {
+                        const tinyLeafTuft = new THREE.Mesh(
+                            new THREE.DodecahedronGeometry(0.65),
+                            new THREE.MeshStandardMaterial({ color: 0x1e3f20, roughness: 0.95 })
+                        );
+                        tinyLeafTuft.position.set(0.45, 0.45, 0);
+                        segGroup.add(tinyLeafTuft);
+                    }
+
+                    pieces.push({ mesh: segGroup, radius: 0.78 * WORLD_SCALE, bounce: 0.32 });
+                }
+
+            } else if (sourceType === 'car') {
+                const bodyColor = extraData.carColor || 0x1d4ed8;
+                const bodyMat = new THREE.MeshStandardMaterial({ color: bodyColor, metalness: 0.45, roughness: 0.55 });
+                const darkMetalMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.5 });
+                const tireMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.95 });
+
+                const frontHalf = new THREE.Group();
+                const frontBody = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.15, 2.2), bodyMat);
+                frontBody.rotation.z = 0.14;
+                frontBody.castShadow = true;
+                frontHalf.add(frontBody);
+                const engineBlock = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.8, 1.1), darkMetalMat);
+                engineBlock.position.set(0, 0.2, -0.8);
+                frontHalf.add(engineBlock);
+                pieces.push({ mesh: frontHalf, radius: 1.5 * WORLD_SCALE, bounce: 0.28 });
+
+                const rearHalf = new THREE.Group();
+                const rearBody = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.1, 2.1), bodyMat);
+                rearBody.rotation.z = -0.18;
+                rearBody.castShadow = true;
+                rearHalf.add(rearBody);
+                const bentRoof = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.55, 1.4), darkMetalMat);
+                bentRoof.position.set(0.1, 0.68, 0.1);
+                bentRoof.rotation.set(0.15, 0.1, -0.25);
+                rearHalf.add(bentRoof);
+                pieces.push({ mesh: rearHalf, radius: 1.5 * WORLD_SCALE, bounce: 0.28 });
+
+                const tireCount = 3 + Math.floor(Math.random() * 2);
+                for (let t = 0; t < tireCount; t++) {
+                    const wheel = new THREE.Mesh(
+                        new THREE.CylinderGeometry(0.46, 0.46, 0.34, 12),
+                        tireMat
+                    );
+                    wheel.rotation.z = Math.PI / 2;
+                    if (t === 0) wheel.scale.set(1.0, 0.72, 1.15);
+                    wheel.castShadow = true;
+                    pieces.push({ mesh: wheel, radius: 0.5 * WORLD_SCALE, bounce: 0.55 });
+                }
+
+            } else if (sourceType === 'house') {
+                const wallMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.9 });
+                const roofMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.92 });
+                const timberMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.9 });
+
+                for (let r = 0; r < 2; r++) {
+                    const brokenRoof = new THREE.Mesh(new THREE.ConeGeometry(3.5, 2.7, 3), roofMat);
+                    brokenRoof.scale.set(1.25, 0.85, 0.65);
+                    brokenRoof.castShadow = true;
+                    pieces.push({ mesh: brokenRoof, radius: 1.85 * WORLD_SCALE, bounce: 0.22 });
+                }
+
+                for (let w = 0; w < 3; w++) {
+                    const wallSlab = new THREE.Mesh(
+                        new THREE.BoxGeometry(2.9 + Math.random() * 1.5, 2.4 + Math.random(), 0.45),
+                        wallMat
+                    );
+                    wallSlab.castShadow = true;
+                    pieces.push({ mesh: wallSlab, radius: 1.5 * WORLD_SCALE, bounce: 0.2 });
+                }
+
+                for (let b = 0; b < 2; b++) {
+                    const beam = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.36, 3.8), timberMat);
+                    beam.castShadow = true;
+                    pieces.push({ mesh: beam, radius: 0.9 * WORLD_SCALE, bounce: 0.28 });
+                }
+
+            } else if (sourceType === 'bicycle') {
+                const frameColor = extraData.frameColor || 0xdc2626;
+                const frameMat = new THREE.MeshStandardMaterial({ color: frameColor, metalness: 0.55, roughness: 0.45 });
+                const chromeMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.8, roughness: 0.3 });
+                const tireMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9 });
+
+                const brokenFrame = new THREE.Group();
+                const tubeA = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.78, 8), frameMat);
+                tubeA.rotation.z = 0.55;
+                tubeA.castShadow = true;
+                brokenFrame.add(tubeA);
+                const tubeB = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.65, 8), frameMat);
+                tubeB.position.set(0.22, -0.12, 0.08);
+                tubeB.rotation.set(0.4, 0.2, -0.7);
+                brokenFrame.add(tubeB);
+                pieces.push({ mesh: brokenFrame, radius: 0.55 * WORLD_SCALE, bounce: 0.42 });
+
+                for (let w = 0; w < 2; w++) {
+                    const bentWheel = new THREE.Group();
+                    const tire = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.045, 8, 18), tireMat);
+                    tire.scale.set(1.0, 0.78, 1.15);
+                    tire.castShadow = true;
+                    bentWheel.add(tire);
+                    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.33, 0.018, 6, 18), chromeMat);
+                    rim.scale.set(1.0, 0.78, 1.15);
+                    bentWheel.add(rim);
+                    pieces.push({ mesh: bentWheel, radius: 0.44 * WORLD_SCALE, bounce: 0.55 });
+                }
+
+                const brokenHandle = new THREE.Group();
+                const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.62, 8), chromeMat);
+                bar.rotation.z = Math.PI / 2;
+                bar.castShadow = true;
+                brokenHandle.add(bar);
+                const fork = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.55, 8), frameMat);
+                fork.position.set(0, -0.24, 0);
+                fork.rotation.x = 0.35;
+                brokenHandle.add(fork);
+                pieces.push({ mesh: brokenHandle, radius: 0.4 * WORLD_SCALE, bounce: 0.45 });
+
+                const seatPiece = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 0.32), tireMat);
+                seatPiece.castShadow = true;
+                pieces.push({ mesh: seatPiece, radius: 0.3 * WORLD_SCALE, bounce: 0.38 });
+
+            } else if (sourceType === 'villager') {
+                const ragdollRoot = new THREE.Group();
+                const shirtColor = extraData.shirtColor || 0x3b82f6;
+                const skinColor = extraData.skinColor || 0xd9b89c;
+                const pantsColor = extraData.pantsColor || 0x1e293b;
+
+                const shirtMat = new THREE.MeshStandardMaterial({ color: shirtColor, roughness: 0.85 });
+                const skinMat = new THREE.MeshStandardMaterial({ color: skinColor, roughness: 0.8 });
+                const pantsMat = new THREE.MeshStandardMaterial({ color: pantsColor, roughness: 0.9 });
+
+                const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.41, 0.37, 1.24, 10), shirtMat);
+                torso.castShadow = true;
+                ragdollRoot.add(torso);
+
+                const headPivot = new THREE.Group();
+                headPivot.position.set(0, 0.66, 0);
+                const head = new THREE.Mesh(new THREE.SphereGeometry(0.35, 12, 12), skinMat);
+                head.position.set(0, 0.28, 0);
+                head.castShadow = true;
+                headPivot.add(head);
+                ragdollRoot.add(headPivot);
+
+                const leftArmPivot = new THREE.Group();
+                leftArmPivot.position.set(-0.46, 0.52, 0);
+                const leftArm = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 8), skinMat);
+                leftArm.position.set(0, -0.42, 0);
+                leftArm.castShadow = true;
+                leftArmPivot.add(leftArm);
+                ragdollRoot.add(leftArmPivot);
+
+                const rightArmPivot = new THREE.Group();
+                rightArmPivot.position.set(0.46, 0.52, 0);
+                const rightArm = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 8), skinMat);
+                rightArm.position.set(0, -0.42, 0);
+                rightArm.castShadow = true;
+                rightArmPivot.add(rightArm);
+                ragdollRoot.add(rightArmPivot);
+
+                const leftLegPivot = new THREE.Group();
+                leftLegPivot.position.set(-0.20, -0.60, 0);
+                const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.11, 0.90, 8), pantsMat);
+                leftLeg.position.set(0, -0.44, 0);
+                leftLeg.castShadow = true;
+                leftLegPivot.add(leftLeg);
+                ragdollRoot.add(leftLegPivot);
+
+                const rightLegPivot = new THREE.Group();
+                rightLegPivot.position.set(0.20, -0.60, 0);
+                const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.11, 0.90, 8), pantsMat);
+                rightLeg.position.set(0, -0.44, 0);
+                rightLeg.castShadow = true;
+                rightLegPivot.add(rightLeg);
+                ragdollRoot.add(rightLegPivot);
+
+                pieces.push({
+                    mesh: ragdollRoot,
+                    radius: 0.65 * WORLD_SCALE,
+                    bounce: 0.22,
+                    isRagdoll: true,
+                    limbs: { headPivot, leftArmPivot, rightArmPivot, leftLegPivot, rightLegPivot },
+                    limbPhase: Math.random() * Math.PI * 2
+                });
+            }
+
+            pieces.forEach((p, idx) => {
+                p.mesh.scale.multiplyScalar(WORLD_SCALE);
+
+                const ejectAngle = (Math.PI * 2 * idx) / pieces.length + (Math.random() - 0.5) * 1.3;
+                const rangeRoll = Math.random();
+                let horizontalSpeed, verticalSpeed;
+
+                if (extraData.isLightningDrop) {
+                    horizontalSpeed = (0.5 + Math.random() * 1.2) * WORLD_SCALE;
+                    verticalSpeed = 0.8 * WORLD_SCALE;
+                } else if (rangeRoll < 0.45) {
+                    horizontalSpeed = (14 + Math.random() * 14) * WORLD_SCALE;
+                    verticalSpeed = (8 + Math.random() * 8) * WORLD_SCALE;
+                } else if (rangeRoll < 0.80) {
+                    horizontalSpeed = (24 + Math.random() * 16) * WORLD_SCALE;
+                    verticalSpeed = (12 + Math.random() * 9) * WORLD_SCALE;
+                } else {
+                    horizontalSpeed = (34 + Math.random() * 20) * WORLD_SCALE;
+                    verticalSpeed = (15 + Math.random() * 10) * WORLD_SCALE;
+                }
+
+                p.mesh.position.copy(ejectOrigin);
+                if (!extraData.isLightningDrop) {
+                    const spreadRadius = getRadiusAtHeight(ejectOrigin.y) * 0.55;
+                    p.mesh.position.x += Math.cos(ejectAngle) * spreadRadius;
+                    p.mesh.position.z += Math.sin(ejectAngle) * spreadRadius;
+                    p.mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+                } else {
+                    p.mesh.rotation.set(0, extraData.yaw || 0, 0);
+                }
+                scene.add(p.mesh);
+
+                ejectedDebrisList.push({
+                    mesh: p.mesh,
+                    radius: p.radius,
+                    bounce: p.bounce,
+                    isRagdoll: !!p.isRagdoll,
+                    limbs: p.limbs || null,
+                    limbPhase: p.limbPhase || 0,
+                    hasWhooshed: false,
+                    velocity: new THREE.Vector3(
+                        Math.cos(ejectAngle) * horizontalSpeed,
+                        verticalSpeed,
+                        Math.sin(ejectAngle) * horizontalSpeed
+                    ),
+                    rotVelocity: extraData.isLightningDrop
+                        ? new THREE.Vector3(2.4, 0, (Math.random() - 0.5) * 1.2)
+                        : new THREE.Vector3((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12),
+                    lifeTimer: 26.0 + Math.random() * 10.0
+                });
+            });
+        }
+
+        // --- 3-E. 3D 낙뢰(번개) 시스템 + 번개 & 천둥 사운드 트리거 ---
+        function strikeLightningAt(targetPos, directVillager = null) {
+            const listenerPos = activeVillager ? activeVillager.mesh.position : camera.position;
+            const strikeDist = listenerPos.distanceTo(targetPos);
+            SoundEngine.playLightningStrike(strikeDist);
+            SoundEngine.playThunder(strikeDist);
+
+            const startY = tornadoParams.currentHeight + 35 * TORNADO_SCALE;
+            const segments = 14;
+            const points = [];
+            for (let i = 0; i <= segments; i++) {
+                const t = i / segments;
+                const y = startY * (1 - t) + targetPos.y * t;
+                const jitter = (i === 0 || i === segments) ? 0 : (1 - Math.abs(t - 0.5) * 1.4) * 5.5 * WORLD_SCALE;
+                points.push(new THREE.Vector3(
+                    targetPos.x + (Math.random() - 0.5) * jitter,
+                    y,
+                    targetPos.z + (Math.random() - 0.5) * jitter
+                ));
+            }
+
+            const boltGroup = new THREE.Group();
+            const coreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 1.0 });
+            const glowMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.65 });
+
+            for (let i = 0; i < points.length - 1; i++) {
+                const pA = points[i];
+                const pB = points[i + 1];
+                const dir = new THREE.Vector3().subVectors(pB, pA);
+                const len = dir.length();
+                const mid = new THREE.Vector3().addVectors(pA, pB).multiplyScalar(0.5);
+
+                const coreSeg = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.16 * WORLD_SCALE, 0.22 * WORLD_SCALE, len, 6),
+                    coreMat
+                );
+                coreSeg.position.copy(mid);
+                coreSeg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+                boltGroup.add(coreSeg);
+
+                const glowSeg = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.52 * WORLD_SCALE, 0.68 * WORLD_SCALE, len, 6),
+                    glowMat
+                );
+                glowSeg.position.copy(mid);
+                glowSeg.quaternion.copy(coreSeg.quaternion);
+                boltGroup.add(glowSeg);
+            }
+
+            const scorchRing = new THREE.Mesh(
+                new THREE.RingGeometry(0.4 * WORLD_SCALE, 3.6 * WORLD_SCALE, 20),
+                new THREE.MeshBasicMaterial({ color: 0xbae6fd, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+            );
+            scorchRing.rotation.x = -Math.PI / 2;
+            scorchRing.position.set(targetPos.x, 0.016, targetPos.z);
+            boltGroup.add(scorchRing);
+
+            scene.add(boltGroup);
+
+            lightningLight.intensity = 24;
+            lightningLight.position.set(targetPos.x, 45 * WORLD_SCALE, targetPos.z);
+
+            lightningStrikes.push({
+                group: boltGroup,
+                coreMat,
+                glowMat,
+                ringMat: scorchRing.material,
+                life: 0.42,
+                maxLife: 0.42
+            });
+
+            const blastRadius = 5.5 * WORLD_SCALE;
+            const blastRadiusSq = blastRadius * blastRadius;
+            villagers.forEach(v => {
+                if (v.isDead || v.isAirborne || v.isElectrocuted) return;
+                const isHit = (v === directVillager) ||
+                    ((v.mesh.position.x - targetPos.x) ** 2 + (v.mesh.position.z - targetPos.z) ** 2 < blastRadiusSq);
+
+                if (isHit) {
+                    v.isElectrocuted = true;
+                    v.electrocuteTimer = 0;
+                    v.electrocuteDuration = 1.65;
+                    v.origShirtColor = v.shirtColor;
+                    v.origSkinColor = 0xfcd5b5;
+                    v.origPantsColor = 0x1e293b;
+
+                    if (v === activeVillager && !isPlayerDead && !isSoulFlying) {
+                        triggerPlayerDeath();
+                    }
+                }
+            });
+        }
+
+        function updateLightningSystem(dt) {
+            nextLightningTimer -= dt;
+            if (nextLightningTimer <= 0) {
+                nextLightningTimer = 1.6 + Math.random() * 2.8;
+
+                const otherAliveVillagers = villagers.filter(
+                    v => !v.isDead && !v.isAirborne && !v.isElectrocuted && v !== activeVillager
+                );
+
+                if (Math.random() < (1 / 3) && otherAliveVillagers.length > 0) {
+                    const targetV = otherAliveVillagers[Math.floor(Math.random() * otherAliveVillagers.length)];
+                    strikeLightningAt(targetV.mesh.position.clone(), targetV);
+                } else {
+                    const strikeRange = FENCE_BOUNDARY + 60 * WORLD_SCALE;
+                    const rx = (Math.random() - 0.5) * 2 * strikeRange;
+                    const rz = (Math.random() - 0.5) * 2 * strikeRange;
+                    strikeLightningAt(new THREE.Vector3(rx, 0, rz), null);
+                }
+            }
+
+            for (let i = lightningStrikes.length - 1; i >= 0; i--) {
+                const s = lightningStrikes[i];
+                s.life -= dt;
+                if (s.life <= 0) {
+                    disposeObject3D(s.group);
+                    scene.remove(s.group);
+                    lightningStrikes.splice(i, 1);
+                } else {
+                    const ratio = s.life / s.maxLife;
+                    s.coreMat.opacity = ratio;
+                    s.glowMat.opacity = ratio * 0.65;
+                    s.ringMat.opacity = ratio * 0.9;
+                }
+            }
+
+            if (lightningLight.intensity > 0) {
+                lightningLight.intensity = Math.max(0, lightningLight.intensity - dt * 95);
+            }
+        }
+
+        // --- 4. 3D 마을 주민 생성 및 빙의(Possession) 시스템 ---
+        function createVillagerMesh() {
+            const group = new THREE.Group();
+
+            const shirtColors = [0x3b82f6, 0x10b981, 0xf59e0b, 0xef4444, 0x8b5cf6, 0xec4899, 0x14b8a6, 0xe2e8f0];
+            const shirtColor = shirtColors[Math.floor(Math.random() * shirtColors.length)];
+
+            const torsoMat = new THREE.MeshStandardMaterial({ color: shirtColor, roughness: 0.7 });
+            const torso = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.42, 0.38, 1.25, 10),
+                torsoMat
+            );
+            torso.position.y = 1.45;
+            torso.castShadow = true;
+            group.add(torso);
+
+            const headMat = new THREE.MeshStandardMaterial({ color: 0xfcd5b5, roughness: 0.6 });
+            const head = new THREE.Mesh(
+                new THREE.SphereGeometry(0.36, 12, 12),
+                headMat
+            );
+            head.position.y = 2.42;
+            head.castShadow = true;
+            group.add(head);
+
+            const legGeo = new THREE.CylinderGeometry(0.14, 0.12, 0.85, 8);
+            const legMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 });
+
+            const leftLeg = new THREE.Mesh(legGeo, legMat);
+            leftLeg.position.set(-0.2, 0.45, 0);
+            leftLeg.castShadow = true;
+            group.add(leftLeg);
+
+            const rightLeg = new THREE.Mesh(legGeo, legMat);
+            rightLeg.position.set(0.2, 0.45, 0);
+            rightLeg.castShadow = true;
+            group.add(rightLeg);
+
+            group.scale.setScalar(WORLD_SCALE);
+
+            return { group, torsoMat, headMat, legMat, leftLeg, rightLeg, shirtColor };
+        }
+
+        function createVillagerInstance(x, z) {
+            const { group, torsoMat, headMat, legMat, leftLeg, rightLeg, shirtColor } = createVillagerMesh();
+            group.position.set(x, 0, z);
+            scene.add(group);
+
+            const vObj = {
+                mesh: group,
+                torsoMat,
+                headMat,
+                legMat,
+                leftLeg,
+                rightLeg,
+                shirtColor,
+                velocity: new THREE.Vector3(),
+                knockbackVel: new THREE.Vector3(),
+                rotVelocity: new THREE.Vector3((Math.random() - 0.5) * 0.35, (Math.random() - 0.5) * 0.35, (Math.random() - 0.5) * 0.35),
+                wanderDir: new THREE.Vector3(Math.random() - 0.5, 0, Math.random() - 0.5).normalize(),
+                wanderTimer: Math.random() * 4,
+                walkPhase: Math.random() * Math.PI * 2,
+                isGrounded: true,
+                isAirborne: false,
+                isDead: false,
+                isElectrocuted: false,
+                electrocuteTimer: 0,
+                electrocuteDuration: 1.65,
+                swallowTimer: 0,
+                hasEjectedCorpse: false
+            };
+            villagers.push(vObj);
+            return vObj;
+        }
+
+        function findFarSafeSpotFromTornado() {
+            const maxBound = FENCE_BOUNDARY - 6 * WORLD_SCALE;
+            let bestPos = null;
+            let bestDist = -1;
+
+            for (let attempt = 0; attempt < 45; attempt++) {
+                let x, z;
+                if (attempt < 20) {
+                    const awayAngle = Math.atan2(-tornadoPos.z, -tornadoPos.x) + (Math.random() - 0.5) * 1.6;
+                    const r = (78 + Math.random() * 26) * WORLD_SCALE;
+                    x = Math.cos(awayAngle) * r;
+                    z = Math.sin(awayAngle) * r;
+                } else {
+                    x = (Math.random() - 0.5) * 2 * maxBound;
+                    z = (Math.random() - 0.5) * 2 * maxBound;
+                }
+
+                x = Math.max(-maxBound, Math.min(maxBound, x));
+                z = Math.max(-maxBound, Math.min(maxBound, z));
+
+                let blocked = false;
+                for (let j = 0; j < destructibleObjects.length; j++) {
+                    const obj = destructibleObjects[j];
+                    if (!obj.isAirborne && !obj.isDestroyed) {
+                        const dx = x - obj.mesh.position.x;
+                        const dz = z - obj.mesh.position.z;
+                        const safeDist = obj.collider.radius + VILLAGER_RADIUS + 0.8 * WORLD_SCALE;
+                        if (dx * dx + dz * dz < safeDist * safeDist) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+                if (blocked) continue;
+
+                const distToTornado = Math.hypot(x - tornadoPos.x, z - tornadoPos.z);
+                if (distToTornado > bestDist) {
+                    bestDist = distToTornado;
+                    bestPos = { x, z };
+                }
+            }
+
+            if (bestPos) return bestPos;
+
+            return {
+                x: tornadoPos.x >= 0 ? -maxBound : maxBound,
+                z: tornadoPos.z >= 0 ? -maxBound : maxBound
+            };
+        }
+
+        function spawnVillagers(count) {
+            for (let i = 0; i < count; i++) {
+                let x = 0;
+                let z = 0;
+
+                for (let attempt = 0; attempt < 25; attempt++) {
+                    const angle = Math.random() * Math.PI * 2;
+                    const dist = 10 * WORLD_SCALE + Math.random() * (FENCE_BOUNDARY - 16 * WORLD_SCALE);
+                    x = Math.cos(angle) * dist;
+                    z = Math.sin(angle) * dist;
+
+                    let blocked = false;
+                    for (let j = 0; j < destructibleObjects.length; j++) {
+                        const obj = destructibleObjects[j];
+                        if (!obj.isAirborne && !obj.isDestroyed) {
+                            const dx = x - obj.mesh.position.x;
+                            const dz = z - obj.mesh.position.z;
+                            const safeDist = obj.collider.radius + VILLAGER_RADIUS + 0.6 * WORLD_SCALE;
+                            if (dx * dx + dz * dz < safeDist * safeDist) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!blocked) break;
+                }
+
+                createVillagerInstance(x, z);
+            }
+        }
+
+        function pickFarthestSafeVillager() {
+            const aliveList = villagers.filter(v => !v.isDead && !v.isAirborne && !v.isElectrocuted && v !== activeVillager);
+
+            const farSafeList = aliveList.filter(v => {
+                const dist = Math.hypot(v.mesh.position.x - tornadoPos.x, v.mesh.position.z - tornadoPos.z);
+                return dist >= MIN_SAFE_SPAWN_DIST;
+            });
+
+            if (farSafeList.length > 0) {
+                farSafeList.sort((a, b) => {
+                    const distA = Math.hypot(a.mesh.position.x - tornadoPos.x, a.mesh.position.z - tornadoPos.z);
+                    const distB = Math.hypot(b.mesh.position.x - tornadoPos.x, b.mesh.position.z - tornadoPos.z);
+                    return distB - distA;
+                });
+                const topCount = Math.min(4, Math.max(1, Math.ceil(farSafeList.length * 0.25)));
+                return farSafeList[Math.floor(Math.random() * topCount)];
+            }
+
+            const safeSpot = findFarSafeSpotFromTornado();
+            return createVillagerInstance(safeSpot.x, safeSpot.z);
+        }
+
+        function possessNextVillager(instantCamera = false) {
+            if (activeBicycle) {
+                dismountBicycle();
+            }
+
+            if (activeVillager && !activeVillager.isDead) {
+                activeVillager.mesh.visible = true;
+            }
+
+            const chosenVillager = pickFarthestSafeVillager();
+
+            if (instantCamera) {
+                activeVillager = chosenVillager;
+                activeVillager.mesh.visible = false;
+                if (fpBodyRig) {
+                    fpBodyRig.visible = true;
+                    if (fpTorsoMesh && activeVillager.shirtColor !== undefined) {
+                        fpTorsoMesh.material.color.setHex(activeVillager.shirtColor);
+                    }
+                }
+
+                const toTornado = new THREE.Vector2(
+                    tornadoPos.x - activeVillager.mesh.position.x,
+                    tornadoPos.z - activeVillager.mesh.position.z
+                );
+                camYaw = Math.atan2(-toTornado.x, -toTornado.y);
+                camPitch = 0.02;
+
+                isPlayerDead = false;
+                isSoulFlying = false;
+                deathTimer = 0;
+                impactShakeIntensity = 0;
+                impactTiltRoll = 0;
+            } else {
+                soulTargetVillager = chosenVillager;
+                soulStartPos.copy(camera.position);
+                soulStartQuat.copy(camera.quaternion);
+                soulFlightProgress = 0;
+                soulArcSide = Math.random() > 0.5 ? 1 : -1;
+                isSoulFlying = true;
+
+                if (fpBodyRig) {
+                    fpBodyRig.visible = false;
+                }
+            }
+        }
+
+        function triggerPlayerDeath(impactVel = null) {
+            if (isPlayerDead || isSoulFlying) return;
+            if (activeBicycle && !activeBicycle.isAirborne) {
+                dismountBicycle();
+            }
+            isPlayerDead = true;
+            deathTimer = RESPAWN_DELAY;
+            impactShakeIntensity = 0.45 * WORLD_SCALE;
+
+            if (activeVillager && impactVel && !activeBicycle) {
+                activeVillager.isAirborne = true;
+                activeVillager.isGrounded = false;
+                activeVillager.velocity.copy(impactVel);
+            }
+        }
+
+        // --- 5. 키보드 및 마우스 입력 설정 ---
+        function setupInputListeners() {
+            window.addEventListener('keydown', (e) => {
+                SoundEngine.init();
+                keys[e.code] = true;
+                if (e.code === 'Space') e.preventDefault();
+
+                if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && activeBicycle && !activeBicycle.isAirborne) {
+                    dismountBicycle();
+                }
+            });
+            window.addEventListener('keyup', (e) => {
+                keys[e.code] = false;
+            });
+
+            const canvas = renderer.domElement;
+
+            canvas.addEventListener('pointerdown', (e) => {
+                SoundEngine.init();
+                isDraggingCamera = true;
+                prevMouse.x = e.clientX;
+                prevMouse.y = e.clientY;
+
+                if (document.pointerLockElement !== canvas && canvas.requestPointerLock) {
+                    try {
+                        const promise = canvas.requestPointerLock();
+                        if (promise && promise.catch) promise.catch(() => {});
+                    } catch (err) {}
+                }
+            });
+
+            window.addEventListener('pointermove', (e) => {
+                if (isPlayerDead || isSoulFlying) return;
+
+                if (document.pointerLockElement === canvas) {
+                    camYaw -= e.movementX * 0.0024;
+                    camPitch = Math.max(-1.38, Math.min(1.38, camPitch - e.movementY * 0.0024));
+                } else if (isDraggingCamera) {
+                    const dx = e.clientX - prevMouse.x;
+                    const dy = e.clientY - prevMouse.y;
+                    prevMouse.x = e.clientX;
+                    prevMouse.y = e.clientY;
+
+                    camYaw -= dx * 0.0045;
+                    camPitch = Math.max(-1.38, Math.min(1.38, camPitch - dy * 0.0045));
+                }
+            });
+
+            window.addEventListener('pointerup', () => {
+                isDraggingCamera = false;
+            });
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        // --- 6. 자율 토네이도 이동 & 성장 업데이트 ---
+        function updateAutonomousTornado(dt) {
+            intensityScale += dt * 0.022;
+            if (intensityScale > 2.75) {
+                intensityScale = 0.85;
+            }
+
+            tornadoParams.currentHeight = tornadoParams.baseHeight * (0.85 + intensityScale * 0.35);
+            tornadoParams.currentRotSpeed = tornadoParams.baseRotSpeed * (0.75 + intensityScale * 0.65);
+            tornadoParams.currentUpdraft = tornadoParams.baseUpdraft * (0.7 + intensityScale * 0.7);
+            tornadoParams.currentWidthBottom = tornadoParams.baseWidthBottom * Math.pow(intensityScale, 0.85);
+            tornadoParams.currentWidthTop = tornadoParams.baseWidthTop * Math.pow(intensityScale, 0.85);
+            tornadoParams.currentDustRadius = tornadoParams.baseDustRadius * Math.pow(intensityScale, 0.9);
+
+            nextWanderChange -= dt;
+            const distToTarget = new THREE.Vector2(wanderTarget.x - tornadoPos.x, wanderTarget.z - tornadoPos.z).length();
+
+            if (nextWanderChange <= 0 || distToTarget < 10 * WORLD_SCALE) {
+                nextWanderChange = 4.5 + Math.random() * 5.0;
+                if (activeVillager && !isPlayerDead && !isSoulFlying && Math.random() < 0.55) {
+                    wanderTarget.set(
+                        activeVillager.mesh.position.x + (Math.random() - 0.5) * 42 * WORLD_SCALE,
+                        0,
+                        activeVillager.mesh.position.z + (Math.random() - 0.5) * 42 * WORLD_SCALE
+                    );
+                } else {
+                    wanderTarget.set(
+                        (Math.random() - 0.5) * 170 * WORLD_SCALE,
+                        0,
+                        (Math.random() - 0.5) * 170 * WORLD_SCALE
+                    );
+                }
+                const maxWander = 98 * WORLD_SCALE;
+                wanderTarget.x = Math.max(-maxWander, Math.min(maxWander, wanderTarget.x));
+                wanderTarget.z = Math.max(-maxWander, Math.min(maxWander, wanderTarget.z));
+            }
+
+            const dir = new THREE.Vector3().subVectors(wanderTarget, tornadoPos).setY(0).normalize();
+            const swirlSide = new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(Math.sin(elapsedTotal * 1.1) * 0.45);
+            const moveSpeed = (12 + intensityScale * 4.5) * TORNADO_SCALE;
+            currentTornadoSpeed = moveSpeed;
+
+            const desiredVel = dir.add(swirlSide).normalize().multiplyScalar(moveSpeed);
+            tornadoVelocity.lerp(desiredVel, dt * 1.4);
+            tornadoPos.addScaledVector(tornadoVelocity, dt);
+
+            tornadoParticles.position.set(tornadoPos.x, 0, tornadoPos.z);
+            dustParticles.position.set(tornadoPos.x, 0, tornadoPos.z);
+            stormCloudCap.position.set(tornadoPos.x, tornadoParams.currentHeight, tornadoPos.z);
+            stormCloudCap.scale.set(0.85 + intensityScale * 0.35, 1, 0.85 + intensityScale * 0.35);
+
+            const posAttr = particleGeometry.attributes.position;
+            const customAttr = particleGeometry.attributes.customData;
+
+            for (let i = 0; i < posAttr.count; i++) {
+                let y = posAttr.getY(i);
+                let hNorm = customAttr.getX(i);
+                let angle = customAttr.getY(i);
+                let rFactor = customAttr.getZ(i);
+                let speedMult = customAttr.getW(i);
+
+                y += tornadoParams.currentUpdraft * speedMult * (0.8 + hNorm) * 0.38;
+                if (y > tornadoParams.currentHeight) y = 0;
+                hNorm = y / tornadoParams.currentHeight;
+
+                const rotDelta = (tornadoParams.currentRotSpeed * 0.052 * speedMult) / (0.28 + hNorm * 0.72);
+                angle += rotDelta;
+
+                const radius = getRadiusAtHeight(y) * rFactor;
+                const wobbleX = Math.sin(y * (0.07 / TORNADO_SCALE) + elapsedTotal * 2.8) * (2.2 * TORNADO_SCALE * intensityScale);
+
+                posAttr.setXYZ(i, Math.cos(angle) * radius + wobbleX, y, Math.sin(angle) * radius);
+                customAttr.setX(i, hNorm);
+                customAttr.setY(i, angle);
+            }
+            posAttr.needsUpdate = true;
+
+            const dustPos = dustGeometry.attributes.position;
+            const dustCustom = dustGeometry.attributes.customData;
+            for (let i = 0; i < dustPos.count; i++) {
+                let angle = dustCustom.getX(i);
+                let rRatio = dustCustom.getY(i);
+                let speed = dustCustom.getZ(i);
+
+                angle += tornadoParams.currentRotSpeed * 0.025 * speed;
+                rRatio += 0.004 * speed;
+                if (rRatio > 1.15) rRatio = Math.random() * 0.2;
+
+                const r = rRatio * tornadoParams.currentDustRadius;
+                dustPos.setXYZ(i, Math.cos(angle) * r, dustPos.getY(i), Math.sin(angle) * r);
+                dustCustom.setX(i, angle);
+                dustCustom.setY(i, rRatio);
+            }
+            dustPos.needsUpdate = true;
+        }
+
+        // --- 7-A. 오브젝트와의 물리 충돌 해결 ---
+        function resolveObjectCollisionsForPosition(pos, velY, isGrounded, vRef, isControlled, dt) {
+            let supportGroundY = 0;
+
+            for (let i = 0; i < destructibleObjects.length; i++) {
+                const obj = destructibleObjects[i];
+                if (obj.isDestroyed) continue;
+
+                const objPos = obj.mesh.position;
+                const col = obj.collider;
+
+                if (obj.isAirborne && objPos.y > 0.2 * WORLD_SCALE) {
+                    const objCenterY = objPos.y + col.height * 0.42;
+                    const villagerCenterY = pos.y + VILLAGER_HEIGHT * 0.5;
+
+                    const dx = pos.x - objPos.x;
+                    const dy = villagerCenterY - objCenterY;
+                    const dz = pos.z - objPos.z;
+                    const distSq = dx * dx + dy * dy + dz * dz;
+                    const hitRadius = col.airRadius + VILLAGER_RADIUS;
+
+                    if (distSq < hitRadius * hitRadius) {
+                        const dist = Math.sqrt(distSq) || 0.001;
+                        const nx = dx / dist;
+                        const nz = dz / dist;
+
+                        const overlap = hitRadius - dist;
+                        pos.x += nx * overlap;
+                        pos.z += nz * overlap;
+
+                        const debrisSpeed = obj.velocity.length() / WORLD_SCALE;
+                        const impactMomentum = debrisSpeed * obj.mass;
+
+                        if (vRef && (impactMomentum > 14.5 || (obj.type === 'house' && debrisSpeed > 6.5))) {
+                            const flingVel = new THREE.Vector3(
+                                nx * 24 * WORLD_SCALE + obj.velocity.x * 0.45,
+                                (18 + Math.random() * 8) * WORLD_SCALE,
+                                nz * 24 * WORLD_SCALE + obj.velocity.z * 0.45
+                            );
+                            vRef.isAirborne = true;
+                            vRef.isGrounded = false;
+                            vRef.velocity.copy(flingVel);
+
+                            if (isControlled) {
+                                triggerPlayerDeath(flingVel);
+                            }
+                            return supportGroundY;
+                        } else if (vRef) {
+                            const knockForce = Math.min(26, 11 + impactMomentum * 0.9) * WORLD_SCALE;
+                            vRef.knockbackVel.x += nx * knockForce;
+                            vRef.knockbackVel.z += nz * knockForce;
+                            if (vRef.isGrounded) {
+                                vRef.velocity.y = Math.max(vRef.velocity.y, 5.5 * WORLD_SCALE);
+                                vRef.isGrounded = false;
+                            }
+
+                            if (isControlled) {
+                                impactShakeIntensity = Math.min(0.65, impactShakeIntensity + 0.34);
+                                impactTiltRoll = (Math.random() > 0.5 ? 1 : -1) * 0.24;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                const objTopY = objPos.y + col.height;
+                const objBottomY = objPos.y;
+
+                if (pos.y >= objTopY + 0.15 * WORLD_SCALE || pos.y + VILLAGER_HEIGHT <= objBottomY) {
+                    continue;
+                }
+
+                if (col.shape === 'cylinder') {
+                    const dx = pos.x - objPos.x;
+                    const dz = pos.z - objPos.z;
+                    const distSq = dx * dx + dz * dz;
+                    const minDist = col.radius + VILLAGER_RADIUS;
+
+                    if (distSq < minDist * minDist) {
+                        const dist = Math.sqrt(distSq) || 0.001;
+                        const overlap = minDist - dist;
+                        pos.x += (dx / dist) * overlap;
+                        pos.z += (dz / dist) * overlap;
+                    }
+                } else {
+                    const rotY = obj.mesh.rotation.y;
+                    const cosR = Math.cos(-rotY);
+                    const sinR = Math.sin(-rotY);
+
+                    const relX = pos.x - objPos.x;
+                    const relZ = pos.z - objPos.z;
+
+                    const localX = relX * cosR - relZ * sinR;
+                    const localZ = relX * sinR + relZ * cosR;
+
+                    const clampedX = Math.max(-col.halfW, Math.min(col.halfW, localX));
+                    const clampedZ = Math.max(-col.halfD, Math.min(col.halfD, localZ));
+
+                    const diffX = localX - clampedX;
+                    const diffZ = localZ - clampedZ;
+                    const distSq = diffX * diffX + diffZ * diffZ;
+
+                    if (distSq < VILLAGER_RADIUS * VILLAGER_RADIUS) {
+                        const stepUpHeight = objTopY - pos.y;
+                        if (stepUpHeight > 0 && stepUpHeight <= 0.65 * WORLD_SCALE && velY <= 2.0 * WORLD_SCALE) {
+                            supportGroundY = Math.max(supportGroundY, objTopY);
+                            continue;
+                        }
+
+                        let pushLocalX = 0;
+                        let pushLocalZ = 0;
+
+                        if (distSq > 0.00001) {
+                            const dist = Math.sqrt(distSq);
+                            const penetration = VILLAGER_RADIUS - dist;
+                            pushLocalX = (diffX / dist) * penetration;
+                            pushLocalZ = (diffZ / dist) * penetration;
+                        } else {
+                            const penLeft = col.halfW + localX;
+                            const penRight = col.halfW - localX;
+                            const penTop = col.halfD + localZ;
+                            const penBottom = col.halfD - localZ;
+                            const minPen = Math.min(penLeft, penRight, penTop, penBottom);
+
+                            if (minPen === penLeft) pushLocalX = -(penLeft + VILLAGER_RADIUS);
+                            else if (minPen === penRight) pushLocalX = penRight + VILLAGER_RADIUS;
+                            else if (minPen === penTop) pushLocalZ = -(penTop + VILLAGER_RADIUS);
+                            else pushLocalZ = penBottom + VILLAGER_RADIUS;
+                        }
+
+                        const invCos = Math.cos(rotY);
+                        const invSin = Math.sin(rotY);
+                        pos.x += pushLocalX * invCos - pushLocalZ * invSin;
+                        pos.z += pushLocalX * invSin + pushLocalZ * invCos;
+                    }
+                }
+            }
+
+            for (let f = 0; f < staticFences.length; f++) {
+                const fence = staticFences[f];
+                if (pos.y >= fence.collisionHeight) continue;
+
+                const cosR = Math.cos(-fence.rotY);
+                const sinR = Math.sin(-fence.rotY);
+                const relX = pos.x - fence.x;
+                const relZ = pos.z - fence.z;
+
+                const localX = relX * cosR - relZ * sinR;
+                const localZ = relX * sinR + relZ * cosR;
+
+                const clampedX = Math.max(-fence.halfW, Math.min(fence.halfW, localX));
+                const clampedZ = Math.max(-fence.halfD, Math.min(fence.halfD, localZ));
+
+                const diffX = localX - clampedX;
+                const diffZ = localZ - clampedZ;
+                const distSq = diffX * diffX + diffZ * diffZ;
+
+                if (distSq < VILLAGER_RADIUS * VILLAGER_RADIUS) {
+                    let pushLocalX = 0;
+                    let pushLocalZ = 0;
+
+                    if (distSq > 0.00001) {
+                        const dist = Math.sqrt(distSq);
+                        const penetration = VILLAGER_RADIUS - dist;
+                        pushLocalX = (diffX / dist) * penetration;
+                        pushLocalZ = (diffZ / dist) * penetration;
+                    } else {
+                        const penLeft = fence.halfW + localX;
+                        const penRight = fence.halfW - localX;
+                        const penTop = fence.halfD + localZ;
+                        const penBottom = fence.halfD - localZ;
+                        const minPen = Math.min(penLeft, penRight, penTop, penBottom);
+
+                        if (minPen === penLeft) pushLocalX = -(penLeft + VILLAGER_RADIUS);
+                        else if (minPen === penRight) pushLocalX = penRight + VILLAGER_RADIUS;
+                        else if (minPen === penTop) pushLocalZ = -(penTop + VILLAGER_RADIUS);
+                        else pushLocalZ = penBottom + VILLAGER_RADIUS;
+                    }
+
+                    const invCos = Math.cos(fence.rotY);
+                    const invSin = Math.sin(fence.rotY);
+                    pos.x += pushLocalX * invCos - pushLocalZ * invSin;
+                    pos.z += pushLocalX * invSin + pushLocalZ * invCos;
+                }
+            }
+
+            return supportGroundY;
+        }
+
+        // --- 7-B. 주민 간 부드러운 충돌 분리 ---
+        function resolveVillagerToVillagerCollisions() {
+            const minSep = VILLAGER_RADIUS * 2.05;
+            const minSepSq = minSep * minSep;
+
+            for (let i = 0; i < villagers.length; i++) {
+                const a = villagers[i];
+                if (a.isDead || a.isAirborne || a.isElectrocuted) continue;
+                if (a === activeVillager && activeBicycle) continue;
+
+                for (let j = i + 1; j < villagers.length; j++) {
+                    const b = villagers[j];
+                    if (b.isDead || b.isAirborne || b.isElectrocuted) continue;
+                    if (b === activeVillager && activeBicycle) continue;
+                    if (Math.abs(a.mesh.position.y - b.mesh.position.y) > 1.8 * WORLD_SCALE) continue;
+
+                    const dx = a.mesh.position.x - b.mesh.position.x;
+                    const dz = a.mesh.position.z - b.mesh.position.z;
+                    const distSq = dx * dx + dz * dz;
+
+                    if (distSq < minSepSq) {
+                        const dist = Math.sqrt(distSq) || 0.001;
+                        const overlap = (minSep - dist) * 0.5;
+                        const nx = (dx / dist) * overlap;
+                        const nz = (dz / dist) * overlap;
+
+                        a.mesh.position.x += nx;
+                        a.mesh.position.z += nz;
+                        b.mesh.position.x -= nx;
+                        b.mesh.position.z -= nz;
+                    }
+                }
+            }
+        }
+
+        // --- 7. 마을 주민 AI, 자전거·집·차·나무 소용돌이 상승·파쇄 물리 ---
+        function updateVillagersAndPhysics(dt) {
+            const suctionRadius = tornadoParams.currentDustRadius * 1.45;
+            const lethalRadius = tornadoParams.currentWidthBottom * 0.72;
+
+            if (dismountCooldown > 0) {
+                dismountCooldown = Math.max(0, dismountCooldown - dt);
+            }
+
+            // 1) 자전거 주행, 탑승 판정 및 토네이도 소용돌이 상승 후 파쇄·파편 방출
+            bicycles.forEach(bike => {
+                if (bike.isDestroyed) {
+                    bike.respawnTimer -= dt;
+                    if (bike.respawnTimer <= 0) {
+                        const newSpot = findSafeBicycleSpot(null);
+                        const newRot = Math.random() * Math.PI * 2;
+                        bike.originX = newSpot.x;
+                        bike.originZ = newSpot.z;
+                        bike.originRotY = newRot;
+
+                        bike.group.visible = true;
+                        bike.group.position.set(newSpot.x, 0, newSpot.z);
+                        bike.group.rotation.set(0, newRot, 0);
+                        bike.yaw = newRot;
+                        bike.speed = 0;
+                        bike.velocity.set(0, 0, 0);
+                        bike.isAirborne = false;
+                        bike.isDestroyed = false;
+                        bike.swallowTimer = 0;
+                        bike.hasEjectedDebris = false;
+                    }
+                    return;
+                }
+
+                const bPos = bike.group.position;
+                const toTornadoBike = new THREE.Vector2(tornadoPos.x - bPos.x, tornadoPos.z - bPos.z);
+                const distToTornado = toTornadoBike.length();
+
+                if (bike.isRidden && !bike.isAirborne && activeVillager && !isPlayerDead && !isSoulFlying) {
+                    let throttle = 0;
+                    if (keys['KeyW'] || keys['ArrowUp']) throttle += 1;
+                    if (keys['KeyS'] || keys['ArrowDown']) throttle -= 0.55;
+
+                    let steerInput = 0;
+                    if (keys['KeyA'] || keys['ArrowLeft']) steerInput += 1;
+                    if (keys['KeyD'] || keys['ArrowRight']) steerInput -= 1;
+
+                    const bikeMaxSpeed = getBicycleMaxSpeed();
+                    const targetSpeed = throttle * bikeMaxSpeed;
+                    bike.speed += (targetSpeed - bike.speed) * Math.min(1, dt * 6.5);
+
+                    const targetSteer = steerInput * 0.45;
+                    bike.steerAngle += (targetSteer - bike.steerAngle) * Math.min(1, dt * 10);
+                    bike.handlebarPivot.rotation.y = bike.steerAngle;
+
+                    if (Math.abs(bike.speed) > 0.2 * WORLD_SCALE) {
+                        const turnRate = 2.35 * (bike.speed >= 0 ? 1 : -1);
+                        bike.yaw += steerInput * turnRate * dt;
+                        camYaw += steerInput * turnRate * dt;
+                    }
+
+                    const forwardX = -Math.sin(bike.yaw);
+                    const forwardZ = -Math.cos(bike.yaw);
+                    bPos.x += forwardX * bike.speed * dt;
+                    bPos.z += forwardZ * bike.speed * dt;
+
+                    if (distToTornado < suctionRadius) {
+                        const pullRatio = 1 - (distToTornado / suctionRadius);
+                        const pullStrength = pullRatio * (tornadoParams.currentUpdraft / TORNADO_SCALE) * 16.5 * WORLD_SCALE;
+                        const dirX = toTornadoBike.x / (distToTornado || 1);
+                        const dirZ = toTornadoBike.y / (distToTornado || 1);
+                        bPos.x += dirX * pullStrength * dt;
+                        bPos.z += dirZ * pullStrength * dt;
+                    }
+
+                    resolveObjectCollisionsForPosition(bPos, 0, true, activeVillager, true, dt);
+                    bike.group.rotation.y = bike.yaw;
+
+                    const wheelRadius = 0.42 * WORLD_SCALE;
+                    const wheelAngularDelta = (bike.speed * dt) / wheelRadius;
+                    bike.frontWheel.rotation.x -= wheelAngularDelta;
+                    bike.rearWheel.rotation.x -= wheelAngularDelta;
+
+                    bike.pedalPhase += wheelAngularDelta * 0.65;
+                    bike.crankPivot.rotation.x = -bike.pedalPhase;
+
+                    const currentPedalIdx = Math.floor(bike.pedalPhase / Math.PI);
+                    if (currentPedalIdx !== lastPedalStepIndex && Math.abs(bike.speed) > 0.4 * WORLD_SCALE) {
+                        lastPedalStepIndex = currentPedalIdx;
+                        SoundEngine.playBicyclePedal(Math.min(1, Math.abs(bike.speed) / Math.max(0.01, bikeMaxSpeed)));
+                    }
+
+                    activeVillager.mesh.position.set(bPos.x, 0.35 * WORLD_SCALE, bPos.z);
+                    activeVillager.mesh.rotation.y = bike.yaw + Math.PI;
+
+                    if (distToTornado < lethalRadius) {
+                        bike.isAirborne = true;
+                        bike.vortexAngle = Math.atan2(bPos.z - tornadoPos.z, bPos.x - tornadoPos.x);
+                        activeVillager.isAirborne = true;
+                        activeVillager.isGrounded = false;
+                        triggerPlayerDeath();
+                    }
+                } else if (bike.isAirborne || (!bike.isRidden && distToTornado < lethalRadius)) {
+                    if (!bike.isAirborne) {
+                        bike.isAirborne = true;
+                        bike.vortexAngle = Math.atan2(bPos.z - tornadoPos.z, bPos.x - tornadoPos.x);
+                    }
+
+                    const hNorm = Math.min(1, Math.max(0, bPos.y / tornadoParams.currentHeight));
+                    const angularVel = (tornadoParams.currentRotSpeed * 3.4) / (0.35 + hNorm * 0.65);
+                    bike.vortexAngle += angularVel * dt;
+
+                    const funnelRadius = getRadiusAtHeight(bPos.y) * bike.vortexRadiusRatio;
+                    const targetX = tornadoPos.x + Math.cos(bike.vortexAngle) * funnelRadius;
+                    const targetZ = tornadoPos.z + Math.sin(bike.vortexAngle) * funnelRadius;
+                    const riseSpeed = (11.5 + (tornadoParams.currentUpdraft / TORNADO_SCALE) * 7.2) * TORNADO_SCALE;
+
+                    const prevX = bPos.x;
+                    const prevY = bPos.y;
+                    const prevZ = bPos.z;
+
+                    bPos.x += (targetX - bPos.x) * Math.min(1, dt * 4.8);
+                    bPos.z += (targetZ - bPos.z) * Math.min(1, dt * 4.8);
+                    bPos.y += riseSpeed * dt;
+
+                    bike.velocity.set(
+                        (bPos.x - prevX) / Math.max(dt, 0.001),
+                        (bPos.y - prevY) / Math.max(dt, 0.001),
+                        (bPos.z - prevZ) / Math.max(dt, 0.001)
+                    );
+
+                    bike.group.rotation.x += bike.rotVelocity.x * dt;
+                    bike.group.rotation.y += bike.rotVelocity.y * dt;
+                    bike.group.rotation.z += bike.rotVelocity.z * dt;
+
+                    if (bike.isRidden && activeVillager) {
+                        activeVillager.mesh.position.copy(bPos);
+                        activeVillager.velocity.copy(bike.velocity);
+                    }
+
+                    bike.swallowTimer += dt;
+                    const breakDuration = 2.0 + Math.abs(bike.originX % 3) * 0.25;
+                    if (bike.swallowTimer >= breakDuration && !bike.hasEjectedDebris) {
+                        bike.hasEjectedDebris = true;
+                        spawnEjectedDebris(
+                            'bicycle',
+                            bPos.clone(),
+                            { frameColor: bike.frameColor }
+                        );
+
+                        if (bike.isRidden) {
+                            if (activeVillager && !activeVillager.isDead) {
+                                spawnEjectedDebris(
+                                    'villager',
+                                    bPos.clone(),
+                                    { shirtColor: activeVillager.shirtColor }
+                                );
+                                activeVillager.isDead = true;
+                                activeVillager.mesh.visible = false;
+                            }
+                            bike.isRidden = false;
+                            if (activeBicycle === bike) {
+                                activeBicycle = null;
+                            }
+                        }
+
+                        bike.isDestroyed = true;
+                        bike.isAirborne = false;
+                        bike.group.visible = false;
+                        bike.respawnTimer = ((BASE_OBJ_RESPAWN_MIN + Math.random() * BASE_OBJ_RESPAWN_RANGE) * REGEN_DELAY_MULT) / BICYCLE_RESPAWN_SPEED_MULT;
+                    }
+                } else if (!bike.isRidden) {
+                    if (activeVillager && !isPlayerDead && !isSoulFlying && !activeBicycle && dismountCooldown <= 0 && !bike.isAirborne && !bike.isDestroyed) {
+                        const pPos = activeVillager.mesh.position;
+                        const saddleX = bPos.x + Math.sin(bike.yaw) * 0.22 * WORLD_SCALE;
+                        const saddleZ = bPos.z + Math.cos(bike.yaw) * 0.22 * WORLD_SCALE;
+                        const dx = pPos.x - saddleX;
+                        const dz = pPos.z - saddleZ;
+                        const horizDist = Math.sqrt(dx * dx + dz * dz);
+
+                        if (horizDist < 0.78 * WORLD_SCALE && pPos.y >= 0.28 * WORLD_SCALE && pPos.y <= 1.55 * WORLD_SCALE) {
+                            mountBicycle(bike);
+                        }
+                    }
+                }
+            });
+
+            // 2) 마을 주민 AI, 번개 감전/탄화 과정, 보행 플레이어 이동/충돌/태풍 물리
+            const charredColor = new THREE.Color(0x111111);
+            const charSkinColor = new THREE.Color(0x1b1918);
+            const sparkEmissive = new THREE.Color(0x38bdf8);
+            const zeroEmissive = new THREE.Color(0x000000);
+
+            villagers.forEach(v => {
+                if (v.isDead) return;
+
+                if (v.isElectrocuted) {
+                    v.electrocuteTimer += dt;
+                    const t = Math.min(1.0, v.electrocuteTimer / v.electrocuteDuration);
+
+                    v.torsoMat.color.copy(new THREE.Color(v.origShirtColor)).lerp(charredColor, t);
+                    v.headMat.color.copy(new THREE.Color(v.origSkinColor)).lerp(charSkinColor, t);
+                    v.legMat.color.copy(new THREE.Color(v.origPantsColor)).lerp(charredColor, t);
+
+                    const flash = Math.max(0, 1 - t * 2.5) * (0.5 + 0.5 * Math.sin(v.electrocuteTimer * 55));
+                    v.torsoMat.emissive.copy(sparkEmissive).multiplyScalar(flash);
+                    v.headMat.emissive.copy(sparkEmissive).multiplyScalar(flash);
+
+                    const jitter = (1 - t) * 0.08 * WORLD_SCALE;
+                    v.mesh.position.x += (Math.random() - 0.5) * jitter;
+                    v.mesh.position.z += (Math.random() - 0.5) * jitter;
+                    v.leftLeg.rotation.x = Math.sin(v.electrocuteTimer * 45) * 0.45 * (1 - t);
+                    v.rightLeg.rotation.x = -Math.sin(v.electrocuteTimer * 45) * 0.45 * (1 - t);
+
+                    if (t > 0.45) {
+                        const fallProgress = (t - 0.45) / 0.55;
+                        v.mesh.rotation.x = fallProgress * (Math.PI * 0.36);
+                    }
+
+                    if (t >= 1.0) {
+                        v.torsoMat.emissive.copy(zeroEmissive);
+                        v.headMat.emissive.copy(zeroEmissive);
+                        spawnEjectedDebris(
+                            'villager',
+                            new THREE.Vector3(v.mesh.position.x, 1.15 * WORLD_SCALE, v.mesh.position.z),
+                            {
+                                shirtColor: 0x111111,
+                                skinColor: 0x1b1918,
+                                pantsColor: 0x0d0d0d,
+                                isLightningDrop: true,
+                                yaw: v.mesh.rotation.y
+                            }
+                        );
+                        v.isDead = true;
+                        v.mesh.visible = false;
+                    }
+                    return;
+                }
+
+                if (v === activeVillager && activeBicycle) return;
+
+                const isControlled = (v === activeVillager && !isPlayerDead && !isSoulFlying);
+
+                const toTornado = new THREE.Vector2(tornadoPos.x - v.mesh.position.x, tornadoPos.z - v.mesh.position.z);
+                const distToTornado = toTornado.length();
+
+                if (!v.isAirborne) {
+                    let moveDir = new THREE.Vector3();
+                    let moveSpeed = 0;
+
+                    if (isControlled) {
+                        const forward = new THREE.Vector3(-Math.sin(camYaw), 0, -Math.cos(camYaw));
+                        const right = new THREE.Vector3(Math.cos(camYaw), 0, -Math.sin(camYaw));
+
+                        if (keys['KeyW'] || keys['ArrowUp']) moveDir.add(forward);
+                        if (keys['KeyS'] || keys['ArrowDown']) moveDir.sub(forward);
+                        if (keys['KeyD'] || keys['ArrowRight']) moveDir.add(right);
+                        if (keys['KeyA'] || keys['ArrowLeft']) moveDir.sub(right);
+
+                        const isSprinting = keys['ShiftLeft'] || keys['ShiftRight'];
+                        moveSpeed = isSprinting ? SPRINT_SPEED : WALK_SPEED;
+
+                        if (keys['Space'] && v.isGrounded) {
+                            v.velocity.y = 11.5 * WORLD_SCALE;
+                            v.isGrounded = false;
+                        }
+                    } else {
+                        if (distToTornado < 55 * WORLD_SCALE) {
+                            moveDir.set(-toTornado.x, 0, -toTornado.y).normalize();
+                            moveSpeed = 13.5 * WORLD_SCALE;
+                        } else {
+                            v.wanderTimer -= dt;
+                            if (v.wanderTimer <= 0) {
+                                v.wanderTimer = 2 + Math.random() * 4;
+                                v.wanderDir.set(Math.random() - 0.5, 0, Math.random() - 0.5).normalize();
+                            }
+                            moveDir.copy(v.wanderDir);
+                            moveSpeed = 4.5 * WORLD_SCALE;
+                        }
+                    }
+
+                    if (moveDir.lengthSq() > 0.001) {
+                        moveDir.normalize();
+                        v.mesh.position.x += moveDir.x * moveSpeed * dt;
+                        v.mesh.position.z += moveDir.z * moveSpeed * dt;
+
+                        if (!isControlled) {
+                            const targetRotY = Math.atan2(moveDir.x, moveDir.z);
+                            let diff = targetRotY - v.mesh.rotation.y;
+                            while (diff < -Math.PI) diff += Math.PI * 2;
+                            while (diff > Math.PI) diff -= Math.PI * 2;
+                            v.mesh.rotation.y += diff * Math.min(1, dt * 12);
+                        } else {
+                            v.mesh.rotation.y = camYaw + Math.PI;
+                        }
+
+                        v.walkPhase += dt * (moveSpeed / WORLD_SCALE) * 1.1;
+                        v.leftLeg.rotation.x = Math.sin(v.walkPhase) * 0.75;
+                        v.rightLeg.rotation.x = -Math.sin(v.walkPhase) * 0.75;
+                    } else {
+                        v.leftLeg.rotation.x *= 0.8;
+                        v.rightLeg.rotation.x *= 0.8;
+                    }
+
+                    if (v.knockbackVel.lengthSq() > 0.0005) {
+                        v.mesh.position.x += v.knockbackVel.x * dt;
+                        v.mesh.position.z += v.knockbackVel.z * dt;
+                        v.knockbackVel.multiplyScalar(Math.max(0, 1 - dt * 6.5));
+                    }
+
+                    const supportGroundY = resolveObjectCollisionsForPosition(
+                        v.mesh.position,
+                        v.velocity.y,
+                        v.isGrounded,
+                        v,
+                        isControlled,
+                        dt
+                    );
+
+                    if (!v.isGrounded || v.mesh.position.y > supportGroundY) {
+                        v.velocity.y -= 28 * WORLD_SCALE * dt;
+                        v.mesh.position.y += v.velocity.y * dt;
+                        if (v.mesh.position.y <= supportGroundY) {
+                            v.mesh.position.y = supportGroundY;
+                            v.velocity.y = 0;
+                            v.isGrounded = true;
+                        } else {
+                            v.isGrounded = false;
+                        }
+                    } else if (v.mesh.position.y < supportGroundY) {
+                        v.mesh.position.y = supportGroundY;
+                        v.velocity.y = 0;
+                        v.isGrounded = true;
+                    }
+                }
+
+                if (distToTornado < suctionRadius) {
+                    const pullRatio = 1 - (distToTornado / suctionRadius);
+                    const pullStrength = pullRatio * (tornadoParams.currentUpdraft / TORNADO_SCALE) * 16.5 * WORLD_SCALE;
+
+                    const dirX = toTornado.x / (distToTornado || 1);
+                    const dirZ = toTornado.y / (distToTornado || 1);
+                    v.mesh.position.x += dirX * pullStrength * dt;
+                    v.mesh.position.z += dirZ * pullStrength * dt;
+
+                    if (!v.isAirborne) {
+                        resolveObjectCollisionsForPosition(v.mesh.position, v.velocity.y, v.isGrounded, v, isControlled, dt);
+                    }
+
+                    if (distToTornado < lethalRadius || v.isAirborne) {
+                        v.isAirborne = true;
+                        v.isGrounded = false;
+
+                        const orbitAngle = Math.atan2(v.mesh.position.z - tornadoPos.z, v.mesh.position.x - tornadoPos.x) + Math.PI / 2 + 0.35;
+                        const spinSpeed = tornadoParams.currentRotSpeed * 18 * TORNADO_SCALE;
+
+                        v.velocity.x = Math.cos(orbitAngle) * spinSpeed - (v.mesh.position.x - tornadoPos.x) * 2.2;
+                        v.velocity.z = Math.sin(orbitAngle) * spinSpeed - (v.mesh.position.z - tornadoPos.z) * 2.2;
+                        v.velocity.y = (14 + (tornadoParams.currentUpdraft / TORNADO_SCALE) * 8) * TORNADO_SCALE;
+
+                        v.mesh.position.addScaledVector(v.velocity, dt);
+                        v.mesh.rotation.x += v.rotVelocity.x * 18 * dt;
+                        v.mesh.rotation.y += v.rotVelocity.y * 18 * dt;
+                        v.mesh.rotation.z += v.rotVelocity.z * 18 * dt;
+
+                        if (v === activeVillager && !isPlayerDead && !isSoulFlying) {
+                            triggerPlayerDeath();
+                        }
+
+                        v.swallowTimer += dt;
+                        const requiredSwallowTime = 2.3 + (v.shirtColor % 5) * 0.3;
+                        if (v.swallowTimer >= requiredSwallowTime && !v.hasEjectedCorpse) {
+                            v.hasEjectedCorpse = true;
+                            const ejectHeight = Math.min(tornadoParams.currentHeight * 0.58, Math.max(18 * TORNADO_SCALE, v.mesh.position.y));
+                            spawnEjectedDebris(
+                                'villager',
+                                new THREE.Vector3(tornadoPos.x, ejectHeight, tornadoPos.z),
+                                { shirtColor: v.shirtColor }
+                            );
+                            v.isDead = true;
+                            v.mesh.visible = false;
+                        }
+                    }
+                } else if (v.isAirborne && !v.isDead && v !== activeVillager) {
+                    v.velocity.y -= 28 * WORLD_SCALE * dt;
+                    v.mesh.position.addScaledVector(v.velocity, dt);
+                    if (v.mesh.position.y <= 0) {
+                        v.mesh.position.y = 0;
+                        v.mesh.rotation.set(0, v.mesh.rotation.y, 0);
+                        v.velocity.set(0, 0, 0);
+                        v.isAirborne = false;
+                        v.isGrounded = true;
+                    }
+                }
+            });
+
+            resolveVillagerToVillagerCollisions();
+
+            // 3) 파괴 가능 오브젝트(집, 나무, 자동차) 토네이도 소용돌이 상승 및 파쇄·파편 방출
+            destructibleObjects.forEach(obj => {
+                if (obj.isDestroyed) {
+                    obj.respawnTimer -= dt;
+                    if (obj.respawnTimer <= 0) {
+                        obj.mesh.visible = true;
+                        obj.mesh.position.set(obj.originX, 0, obj.originZ);
+                        obj.mesh.rotation.set(0, obj.originRotY, 0);
+                        obj.velocity.set(0, 0, 0);
+                        obj.isAirborne = false;
+                        obj.isDestroyed = false;
+                        obj.swallowTimer = 0;
+                        obj.hasEjectedDebris = false;
+
+                        if (obj.footprintMesh) {
+                            obj.footprintMesh.visible = false;
+                        }
+                    }
+                    return;
+                }
+
+                const mesh = obj.mesh;
+                const distToCore = new THREE.Vector2(mesh.position.x - tornadoPos.x, mesh.position.z - tornadoPos.z).length();
+
+                if (distToCore < lethalRadius || obj.isAirborne) {
+                    if (!obj.isAirborne) {
+                        obj.isAirborne = true;
+                        obj.vortexAngle = Math.atan2(mesh.position.z - tornadoPos.z, mesh.position.x - tornadoPos.x);
+
+                        if (obj.type === 'house' && obj.footprintMesh && !obj.footprintMesh.visible) {
+                            obj.footprintMesh.visible = true;
+                        }
+                    }
+
+                    const hNorm = Math.min(1, Math.max(0, mesh.position.y / tornadoParams.currentHeight));
+                    const angularVel = ((tornadoParams.currentRotSpeed * 3.1) / (0.35 + hNorm * 0.65)) / Math.sqrt(obj.mass);
+                    obj.vortexAngle += angularVel * dt;
+
+                    const funnelRadius = getRadiusAtHeight(mesh.position.y) * obj.vortexRadiusRatio;
+                    const targetX = tornadoPos.x + Math.cos(obj.vortexAngle) * funnelRadius;
+                    const targetZ = tornadoPos.z + Math.sin(obj.vortexAngle) * funnelRadius;
+                    const riseSpeed = ((9.5 + (tornadoParams.currentUpdraft / TORNADO_SCALE) * 6.8) / obj.mass) * TORNADO_SCALE;
+
+                    const prevX = mesh.position.x;
+                    const prevY = mesh.position.y;
+                    const prevZ = mesh.position.z;
+
+                    mesh.position.x += (targetX - mesh.position.x) * Math.min(1, dt * 4.2);
+                    mesh.position.z += (targetZ - mesh.position.z) * Math.min(1, dt * 4.2);
+                    mesh.position.y += riseSpeed * dt;
+
+                    obj.velocity.set(
+                        (mesh.position.x - prevX) / Math.max(dt, 0.001),
+                        (mesh.position.y - prevY) / Math.max(dt, 0.001),
+                        (mesh.position.z - prevZ) / Math.max(dt, 0.001)
+                    );
+
+                    mesh.rotation.x += obj.rotVelocity.x * dt;
+                    mesh.rotation.y += obj.rotVelocity.y * dt;
+                    mesh.rotation.z += obj.rotVelocity.z * dt;
+
+                    obj.swallowTimer += dt;
+                    const breakDuration = 1.9 + obj.mass * 0.85;
+                    if (obj.swallowTimer >= breakDuration && !obj.hasEjectedDebris) {
+                        obj.hasEjectedDebris = true;
+                        spawnEjectedDebris(
+                            obj.type,
+                            mesh.position.clone(),
+                            { carColor: obj.type === 'car' ? obj.mesh.children[0].material.color.getHex() : null }
+                        );
+
+                        obj.isDestroyed = true;
+                        obj.isAirborne = false;
+                        obj.mesh.visible = false;
+                        obj.respawnTimer = (BASE_OBJ_RESPAWN_MIN + Math.random() * BASE_OBJ_RESPAWN_RANGE) * REGEN_DELAY_MULT;
+
+                        if (obj.type === 'house' && obj.footprintMesh) {
+                            obj.footprintMesh.visible = true;
+                        }
+                    }
+                }
+            });
+
+            // 4) 방출된 파편 및 래그돌 사체 물리 업데이트 + 파편 날아오는 소리
+            for (let i = ejectedDebrisList.length - 1; i >= 0; i--) {
+                const d = ejectedDebrisList[i];
+                d.lifeTimer -= dt;
+
+                if (d.lifeTimer <= 0) {
+                    disposeObject3D(d.mesh);
+                    scene.remove(d.mesh);
+                    ejectedDebrisList.splice(i, 1);
+                    continue;
+                }
+
+                d.velocity.y -= 26.0 * WORLD_SCALE * dt;
+                d.mesh.position.addScaledVector(d.velocity, dt);
+
+                const floorY = d.isRagdoll ? 0.36 * WORLD_SCALE : d.radius * 0.45;
+                if (d.mesh.position.y > floorY) {
+                    d.mesh.rotation.x += d.rotVelocity.x * dt;
+                    d.mesh.rotation.y += d.rotVelocity.y * dt;
+                    d.mesh.rotation.z += d.rotVelocity.z * dt;
+
+                    if (d.isRagdoll && d.limbs) {
+                        d.limbPhase += dt * 14.0;
+                        d.limbs.headPivot.rotation.x = Math.sin(d.limbPhase) * 0.45;
+                        d.limbs.leftArmPivot.rotation.z = -0.6 + Math.sin(d.limbPhase * 1.2) * 0.85;
+                        d.limbs.rightArmPivot.rotation.z = 0.6 - Math.cos(d.limbPhase * 1.2) * 0.85;
+                        d.limbs.leftLegPivot.rotation.x = Math.sin(d.limbPhase * 0.9) * 0.7;
+                        d.limbs.rightLegPivot.rotation.x = -Math.sin(d.limbPhase * 0.9) * 0.7;
+                    }
+
+                    if (!d.hasWhooshed && activeVillager && !isPlayerDead && !isSoulFlying) {
+                        const pPos = activeVillager.mesh.position;
+                        const distToPlayer = d.mesh.position.distanceTo(pPos);
+                        const speedNorm = d.velocity.length() / WORLD_SCALE;
+                        if (distToPlayer < 26 * WORLD_SCALE && speedNorm > 14.0) {
+                            d.hasWhooshed = true;
+                            SoundEngine.playDebrisWhoosh(distToPlayer, speedNorm / 25.0);
+                        }
+                    }
+                } else {
+                    d.mesh.position.y = floorY;
+                    if (Math.abs(d.velocity.y) > 2.2 * WORLD_SCALE) {
+                        d.velocity.y = -d.velocity.y * d.bounce

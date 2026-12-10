@@ -1,0 +1,941 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Aether Bloom</title>
+    <script src="preview-optimizer.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #05060b;
+            cursor: none;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            touch-action: none;
+        }
+    </style>
+</head>
+<body oncontextmenu="return false;">
+
+    <canvas id="world"></canvas>
+
+    <script>
+        /**
+         * AETHER BLOOM
+         * A completely text-free, intuitive harmonic light-gathering experience.
+         * Drag anywhere to weave gravity wells and harmonic ripples that guide
+         * drifting motes of light into the central geometric blossom.
+         */
+
+        const canvas = document.getElementById('world');
+        const ctx = canvas.getContext('2d');
+
+        // 크롬 및 파이어폭스 우클릭 컨텍스트 메뉴 완전 차단
+        window.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            return false;
+        }, { capture: true });
+
+        let width = window.innerWidth;
+        let height = window.innerHeight;
+        let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+        function resizeCanvas() {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            dpr = Math.min(window.devicePixelRatio || 1, 2);
+            canvas.width = width * dpr;
+            canvas.height = height * dpr;
+            ctx.scale(dpr, dpr);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // ==========================================
+        // WEB AUDIO API - GENERATIVE AMBIENT SYNTH
+        // ==========================================
+        class HarmonicSynth {
+            constructor() {
+                this.ctx = null;
+                this.masterGain = null;
+                this.isInitialized = false;
+                this.isMuted = false;
+
+                // Evolving pentatonic & lydian harmonic scales (in Hz) across 6 bloom stages
+                this.scales = [
+                    // Stage 0: Deep C Major Pentatonic
+                    [261.63, 293.66, 329.63, 392.00, 440.00, 523.25],
+                    // Stage 1: F Lydian Ethereal
+                    [349.23, 392.00, 440.00, 493.88, 523.25, 659.25],
+                    // Stage 2: A Minor 9th
+                    [220.00, 261.63, 329.63, 392.00, 493.88, 659.25],
+                    // Stage 3: D Major 9th / Lydian
+                    [293.66, 369.99, 440.00, 554.37, 659.25, 739.99],
+                    // Stage 4: E Major Add9
+                    [329.63, 415.30, 493.88, 622.25, 739.99, 830.61],
+                    // Stage 5: Transcendent Celestial Harmonic
+                    [523.25, 659.25, 783.99, 987.77, 1174.66, 1318.51]
+                ];
+
+                this.noteIndex = 0;
+                this.attractNoteIndex = 0;
+            }
+
+            init() {
+                if (this.isInitialized) {
+                    if (this.ctx && this.ctx.state === 'suspended') {
+                        this.ctx.resume();
+                    }
+                    return;
+                }
+
+                try {
+                    const AudioContext = window.AudioContext || window.webkitAudioContext;
+                    this.ctx = new AudioContext();
+
+                    this.masterGain = this.ctx.createGain();
+                    this.masterGain.gain.setValueAtTime(0.45, this.ctx.currentTime);
+                    this.masterGain.connect(this.ctx.destination);
+
+                    // 지속적으로 "지잉~" 소리를 내던 상시 드론 오실레이터(droneOsc1, droneOsc2) 제거
+
+                    this.isInitialized = true;
+                } catch (e) {
+                    // Fail silently if audio is blocked
+                }
+            }
+
+            // 끌어당기는 오브젝트 1개당 재생되는 개별 효과음 (볼륨 상향 + 재생 시간 미세 연장 + 페이드 적용)
+            playAttractNote(stage, proximity = 0.5) {
+                if (!this.isInitialized || this.isMuted) return;
+                const now = this.ctx.currentTime;
+                const s = Math.min(stage, this.scales.length - 1);
+                const scale = this.scales[s];
+
+                const freq = scale[this.attractNoteIndex % scale.length] * 2;
+                this.attractNoteIndex++;
+
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq * 0.98, now);
+                osc.frequency.exponentialRampToValueAtTime(freq * 1.02, now + 0.48);
+
+                // 볼륨 상향(0.045 ~ 0.080) 및 아주 조금 늘어난 재생 시간(0.58초) + 페이드 인/아웃
+                const peak = 0.045 + Math.min(1, proximity) * 0.035;
+                gain.gain.setValueAtTime(0.0001, now);
+                gain.gain.exponentialRampToValueAtTime(peak, now + 0.07);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.58);
+
+                osc.connect(gain);
+                gain.connect(this.masterGain);
+
+                osc.start(now);
+                osc.stop(now + 0.60);
+            }
+
+            playChime(stage, velocityRatio = 0.5) {
+                if (!this.isInitialized || this.isMuted) return;
+                const now = this.ctx.currentTime;
+                const s = Math.min(stage, this.scales.length - 1);
+                const scale = this.scales[s];
+
+                // Arpeggiate gently with subtle randomness
+                const freq = scale[this.noteIndex % scale.length] * (Math.random() > 0.82 ? 2 : 1);
+                this.noteIndex++;
+
+                const osc = this.ctx.createOscillator();
+                const subOsc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, now);
+
+                subOsc.type = 'triangle';
+                subOsc.frequency.setValueAtTime(freq * 0.5, now);
+
+                const peak = Math.min(0.18, 0.06 + velocityRatio * 0.08);
+                gain.gain.setValueAtTime(0.0001, now);
+                gain.gain.exponentialRampToValueAtTime(peak, now + 0.03);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.8);
+
+                osc.connect(gain);
+                subOsc.connect(gain);
+                gain.connect(this.masterGain);
+
+                osc.start(now);
+                subOsc.start(now);
+                osc.stop(now + 1.85);
+                subOsc.stop(now + 1.85);
+            }
+
+            playBloomChord(stage) {
+                if (!this.isInitialized || this.isMuted) return;
+                const now = this.ctx.currentTime;
+                const s = Math.min(stage, this.scales.length - 1);
+                const scale = this.scales[s];
+
+                // Play a lush 4-note shimmering chord
+                [0, 2, 3, 5].forEach((idx, i) => {
+                    const freq = scale[idx % scale.length];
+                    const osc = this.ctx.createOscillator();
+                    const gain = this.ctx.createGain();
+
+                    osc.type = i % 2 === 0 ? 'sine' : 'triangle';
+                    osc.frequency.setValueAtTime(freq, now + i * 0.09);
+
+                    gain.gain.setValueAtTime(0.0001, now + i * 0.09);
+                    gain.gain.exponentialRampToValueAtTime(0.09, now + i * 0.09 + 0.25);
+                    gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.09 + 3.6);
+
+                    osc.connect(gain);
+                    gain.connect(this.masterGain);
+
+                    osc.start(now + i * 0.09);
+                    osc.stop(now + i * 0.09 + 3.7);
+                });
+            }
+
+            playPulse(xRatio, yRatio) {
+                if (!this.isInitialized || this.isMuted) return;
+                const now = this.ctx.currentTime;
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                const baseFreq = 110 + (1 - yRatio) * 110;
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(baseFreq, now);
+                osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.5, now + 0.45);
+
+                gain.gain.setValueAtTime(0.0001, now);
+                gain.gain.exponentialRampToValueAtTime(0.06, now + 0.04);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.5);
+
+                osc.connect(gain);
+                gain.connect(this.masterGain);
+
+                osc.start(now);
+                osc.stop(now + 0.55);
+            }
+        }
+
+        const synth = new HarmonicSynth();
+
+        // ==========================================
+        // PALETTES & VISUAL STATE
+        // ==========================================
+        const palettes = [
+            { bg: '#050711', coreHue: 195, accentHue: 230, sat: 85 }, // Deep Astral Cyan
+            { bg: '#060a14', coreHue: 165, accentHue: 205, sat: 82 }, // Bioluminescent Teal
+            { bg: '#090614', coreHue: 265, accentHue: 310, sat: 85 }, // Nebula Violet
+            { bg: '#0f0612', coreHue: 325, accentHue: 35,  sat: 88 }, // Rose Gold Aurora
+            { bg: '#100906', coreHue: 42,  accentHue: 15,  sat: 92 }, // Solar Amber
+            { bg: '#080b14', coreHue: 185, accentHue: 48,  sat: 95 }  // Prismatic Solstice
+        ];
+
+        // ==========================================
+        // GAME ENTITIES
+        // ==========================================
+        const state = {
+            collected: 0,
+            stage: 0,
+            stageProgress: 0,
+            stageThresholds: [10, 24, 42, 65, 95, 135],
+            corePulse: 0,
+            coreRotation: 0,
+            currentHue: 195,
+            currentAccentHue: 230,
+            pointer: {
+                x: width * 0.5,
+                y: height * 0.5,
+                prevX: width * 0.5,
+                prevY: height * 0.5,
+                vx: 0,
+                vy: 0,
+                active: false,
+                visible: false,
+                trail: [],
+                // 현재 좌클릭 유지 중 이미 효과음이 재생된 오브젝트를 추적하는 Set
+                attractedSet: new Set()
+            },
+            particles: [],
+            bursts: [],
+            ripples: [],
+            ambientStars: [],
+            idleTime: 0
+        };
+
+        // Create background depth stars
+        function initStars() {
+            state.ambientStars = [];
+            const count = Math.floor((width * height) / 14000);
+            for (let i = 0; i < count; i++) {
+                state.ambientStars.push({
+                    x: Math.random() * width,
+                    y: Math.random() * height,
+                    size: Math.random() * 1.4 + 0.3,
+                    alpha: Math.random() * 0.4 + 0.1,
+                    phase: Math.random() * Math.PI * 2,
+                    speed: Math.random() * 0.015 + 0.005
+                });
+            }
+        }
+
+        // Spawn a floating light mote scaled to the viewport aspect ratio
+        function spawnMote(initial = false) {
+            const cx = width * 0.5;
+            const cy = height * 0.5;
+            const angle = Math.random() * Math.PI * 2;
+
+            // Elliptical scale matching screen width & height aspect ratio
+            const scale = initial
+                ? 0.24 + Math.random() * 0.72
+                : 1.04 + Math.random() * 0.12;
+            const margin = initial ? 0 : 25;
+
+            const rx = cx * scale + margin;
+            const ry = cy * scale + margin;
+
+            const x = cx + Math.cos(angle) * rx;
+            const y = cy + Math.sin(angle) * ry;
+
+            // Gentle tangential orbital drift
+            const tangent = angle + (Math.random() > 0.5 ? Math.PI * 0.5 : -Math.PI * 0.5);
+            const speed = 0.25 + Math.random() * 0.45;
+
+            const palette = palettes[Math.min(state.stage, palettes.length - 1)];
+            const hueOffset = (Math.random() - 0.5) * 45;
+
+            state.particles.push({
+                x,
+                y,
+                vx: Math.cos(tangent) * speed,
+                vy: Math.sin(tangent) * speed,
+                radius: 2.4 + Math.random() * 2.2,
+                hue: (palette.coreHue + hueOffset + 360) % 360,
+                phase: Math.random() * Math.PI * 2,
+                history: [],
+                energized: 0
+            });
+        }
+
+        function createBurst(x, y, hue, count = 12, speedScale = 1) {
+            for (let i = 0; i < count; i++) {
+                const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+                const speed = (1.2 + Math.random() * 3.2) * speedScale;
+                state.bursts.push({
+                    x,
+                    y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed,
+                    life: 1.0,
+                    decay: 0.018 + Math.random() * 0.02,
+                    size: 1.5 + Math.random() * 2.5,
+                    hue: (hue + (Math.random() - 0.5) * 30 + 360) % 360
+                });
+            }
+        }
+
+        function createRipple(x, y, maxRadius, hue, lineWidth = 1.5) {
+            state.ripples.push({
+                x,
+                y,
+                radius: 4,
+                maxRadius,
+                life: 1.0,
+                hue,
+                lineWidth
+            });
+        }
+
+        function resetGame() {
+            state.collected = 0;
+            state.stage = 0;
+            state.stageProgress = 0;
+            state.corePulse = 1.0;
+            state.particles = [];
+            state.bursts = [];
+            state.ripples = [];
+            state.pointer.attractedSet.clear();
+
+            const cx = width * 0.5;
+            const cy = height * 0.5;
+            createRipple(cx, cy, Math.min(width, height) * 0.45, palettes[0].coreHue, 2);
+
+            for (let i = 0; i < 36; i++) {
+                spawnMote(true);
+            }
+        }
+
+        // ==========================================
+        // INPUT HANDLING (MOUSE + MULTI-TOUCH)
+        // ==========================================
+        function onPointerDown(x, y) {
+            synth.init();
+            state.pointer.attractedSet.clear();
+            state.pointer.active = true;
+            state.pointer.visible = true;
+            state.pointer.x = x;
+            state.pointer.y = y;
+            state.pointer.prevX = x;
+            state.pointer.prevY = y;
+            state.pointer.vx = 0;
+            state.pointer.vy = 0;
+            state.pointer.trail = [{ x, y, life: 1 }];
+            state.idleTime = 0;
+
+            createRipple(x, y, 130, state.currentHue, 1.5);
+            synth.playPulse(x / width, y / height);
+        }
+
+        function onPointerMove(x, y) {
+            state.pointer.visible = true;
+            state.pointer.vx = x - state.pointer.x;
+            state.pointer.vy = y - state.pointer.y;
+            state.pointer.prevX = state.pointer.x;
+            state.pointer.prevY = state.pointer.y;
+            state.pointer.x = x;
+            state.pointer.y = y;
+
+            if (state.pointer.active) {
+                state.idleTime = 0;
+                state.pointer.trail.push({ x, y, life: 1.0 });
+                if (state.pointer.trail.length > 26) {
+                    state.pointer.trail.shift();
+                }
+
+                // Spawn subtle harmonic wave rings while dragging fast
+                const speed = Math.hypot(state.pointer.vx, state.pointer.vy);
+                if (speed > 14 && Math.random() > 0.65) {
+                    createRipple(x, y, 65 + speed * 0.8, state.currentAccentHue, 1);
+                }
+            }
+        }
+
+        function onPointerUp() {
+            state.pointer.active = false;
+            state.pointer.vx = 0;
+            state.pointer.vy = 0;
+            state.pointer.attractedSet.clear();
+        }
+
+        canvas.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) {
+                e.preventDefault();
+                return;
+            }
+            onPointerDown(e.clientX, e.clientY);
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            onPointerMove(e.clientX, e.clientY);
+        });
+
+        window.addEventListener('mouseup', (e) => {
+            if (e.button === 0) {
+                onPointerUp();
+            }
+        });
+
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            if (e.touches.length > 0) {
+                const t = e.touches[0];
+                onPointerDown(t.clientX, t.clientY);
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if (e.touches.length > 0) {
+                const t = e.touches[0];
+                onPointerMove(t.clientX, t.clientY);
+            }
+        }, { passive: false });
+
+        window.addEventListener('touchend', () => {
+            onPointerUp();
+        });
+
+        // ==========================================
+        // PHYSICS & EVOLUTION UPDATE
+        // ==========================================
+        function update(time) {
+            const cx = width * 0.5;
+            const cy = height * 0.5;
+            const minDim = Math.min(width, height);
+            const coreRadius = minDim * (0.055 + state.stage * 0.008);
+
+            // Smooth chromatic interpolation between stages
+            const targetPalette = palettes[Math.min(state.stage, palettes.length - 1)];
+            state.currentHue += (targetPalette.coreHue - state.currentHue) * 0.02;
+            state.currentAccentHue += (targetPalette.accentHue - state.currentAccentHue) * 0.02;
+
+            state.coreRotation += 0.004 + state.stage * 0.0012;
+            state.corePulse *= 0.93;
+
+            if (!state.pointer.active) {
+                state.idleTime += 0.016;
+            }
+
+            // Update pointer trail
+            for (let i = state.pointer.trail.length - 1; i >= 0; i--) {
+                state.pointer.trail[i].life -= 0.045;
+                if (state.pointer.trail[i].life <= 0) {
+                    state.pointer.trail.splice(i, 1);
+                }
+            }
+
+            // Maintain particle population
+            const desiredMotes = 34 + state.stage * 5;
+            if (state.particles.length < desiredMotes && Math.random() < 0.15) {
+                spawnMote(false);
+            }
+
+            // Update light motes
+            for (let i = state.particles.length - 1; i >= 0; i--) {
+                const p = state.particles[i];
+                p.phase += 0.04;
+
+                // Record smooth ribbon history
+                p.history.push({ x: p.x, y: p.y });
+                if (p.history.length > 10) {
+                    p.history.shift();
+                }
+
+                // Vector toward central blossom
+                const dxCore = cx - p.x;
+                const dyCore = cy - p.y;
+                const distCore = Math.hypot(dxCore, dyCore) || 1;
+
+                // Subtle ambient orbital drift so particles float gracefully
+                const orbAngle = Math.atan2(dyCore, dxCore) + Math.PI * 0.48;
+                p.vx += Math.cos(orbAngle) * 0.008;
+                p.vy += Math.sin(orbAngle) * 0.008;
+
+                // Gentle inner pull when very close to core
+                if (distCore < coreRadius * 2.4) {
+                    const pull = (1 - distCore / (coreRadius * 2.4)) * 0.18;
+                    p.vx += (dxCore / distCore) * pull;
+                    p.vy += (dyCore / distCore) * pull;
+                }
+
+                // Interactive Gravity Well & Flow Stream when user touches/drags
+                p.energized *= 0.94;
+                if (state.pointer.active) {
+                    const dxPtr = state.pointer.x - p.x;
+                    const dyPtr = state.pointer.y - p.y;
+                    const distPtr = Math.hypot(dxPtr, dyPtr) || 1;
+                    const influenceRadius = minDim * 0.36;
+
+                    if (distPtr < influenceRadius) {
+                        const factor = 1 - distPtr / influenceRadius;
+                        p.energized = Math.min(1, p.energized + factor * 0.25);
+
+                        // 좌클릭 동안 새로 끌어당겨지는 오브젝트 1개당 효과음 1개씩 재생
+                        if (!state.pointer.attractedSet.has(p)) {
+                            state.pointer.attractedSet.add(p);
+                            synth.playAttractNote(state.stage, factor);
+                        }
+
+                        // Harmonic vortex + attraction toward cursor + cursor momentum transfer
+                        const pullStrength = factor * 0.32;
+                        p.vx += (dxPtr / distPtr) * pullStrength;
+                        p.vy += (dyPtr / distPtr) * pullStrength;
+
+                        // Drag momentum sweeps motes along the gesture path
+                        p.vx += state.pointer.vx * factor * 0.045;
+                        p.vy += state.pointer.vy * factor * 0.045;
+
+                        // Gentle swirl around pointer
+                        const swirlAngle = Math.atan2(dyPtr, dxPtr) + Math.PI * 0.5;
+                        p.vx += Math.cos(swirlAngle) * factor * 0.14;
+                        p.vy += Math.sin(swirlAngle) * factor * 0.14;
+                    }
+                }
+
+                // Aspect-ratio-aware soft boundary containment so particles stay framed on any screen
+                const normDist = Math.hypot((p.x - cx) / (cx * 1.18), (p.y - cy) / (cy * 1.18));
+                if (normDist > 1) {
+                    p.vx += (dxCore / distCore) * 0.05;
+                    p.vy += (dyCore / distCore) * 0.05;
+                }
+
+                // Fluid damping
+                p.vx *= 0.965;
+                p.vy *= 0.965;
+
+                // Cap max speed
+                const speed = Math.hypot(p.vx, p.vy);
+                const maxSpeed = 9.5;
+                if (speed > maxSpeed) {
+                    p.vx = (p.vx / speed) * maxSpeed;
+                    p.vy = (p.vy / speed) * maxSpeed;
+                }
+
+                p.x += p.vx;
+                p.y += p.vy;
+
+                // Check absorption into central geometric blossom
+                if (distCore < coreRadius * 0.95) {
+                    state.collected++;
+                    state.corePulse = 1.0;
+
+                    createBurst(p.x, p.y, p.hue, 10, 0.9);
+                    createRipple(cx, cy, coreRadius * 2.6, p.hue, 1.4);
+                    synth.playChime(state.stage, Math.min(1, speed / 6));
+
+                    state.particles.splice(i, 1);
+                    spawnMote(false);
+
+                    // Check stage evolution
+                    const currentThreshold = state.stageThresholds[Math.min(state.stage, state.stageThresholds.length - 1)];
+                    if (state.collected >= currentThreshold && state.stage < palettes.length - 1) {
+                        state.stage++;
+                        synth.playBloomChord(state.stage);
+
+                        // Grand celebratory geometric shockwave
+                        createRipple(cx, cy, minDim * 0.65, palettes[state.stage].coreHue, 3.0);
+                        createRipple(cx, cy, minDim * 0.45, palettes[state.stage].accentHue, 1.8);
+                        createBurst(cx, cy, palettes[state.stage].coreHue, 36, 1.8);
+                    } else if (state.stage === palettes.length - 1 && state.collected % 25 === 0) {
+                        // Continuous transcendent bursts at max bloom
+                        synth.playBloomChord(state.stage);
+                        createRipple(cx, cy, minDim * 0.55, state.currentAccentHue, 2.2);
+                        createBurst(cx, cy, state.currentHue, 24, 1.5);
+                    }
+                }
+            }
+
+            // Update particle bursts
+            for (let i = state.bursts.length - 1; i >= 0; i--) {
+                const b = state.bursts[i];
+                b.x += b.vx;
+                b.y += b.vy;
+                b.vx *= 0.94;
+                b.vy *= 0.94;
+                b.life -= b.decay;
+                if (b.life <= 0) {
+                    state.bursts.splice(i, 1);
+                }
+            }
+
+            // Update expanding harmonic ripples
+            for (let i = state.ripples.length - 1; i >= 0; i--) {
+                const r = state.ripples[i];
+                r.radius += (r.maxRadius - r.radius) * 0.065;
+                r.life -= 0.018;
+                if (r.life <= 0) {
+                    state.ripples.splice(i, 1);
+                }
+            }
+        }
+
+        // ==========================================
+        // RENDERING PIPELINE
+        // ==========================================
+        function drawSacredBlossom(cx, cy, baseRadius, time) {
+            const stage = state.stage;
+            const prevThresh = stage === 0 ? 0 : state.stageThresholds[stage - 1];
+            const nextThresh = state.stageThresholds[Math.min(stage, state.stageThresholds.length - 1)];
+            const progress = Math.min(1, Math.max(0, (state.collected - prevThresh) / (nextThresh - prevThresh)));
+
+            const pulseScale = 1 + state.corePulse * 0.18 + Math.sin(time * 0.0025) * 0.03;
+            const r = baseRadius * pulseScale;
+
+            ctx.save();
+            ctx.translate(cx, cy);
+
+            // 1. Ambient Core Aura Glow
+            const auraGrad = ctx.createRadialGradient(0, 0, r * 0.1, 0, 0, r * 3.8);
+            auraGrad.addColorStop(0, `hsla(${state.currentHue}, 90%, 68%, ${0.28 + state.corePulse * 0.2})`);
+            auraGrad.addColorStop(0.45, `hsla(${state.currentAccentHue}, 85%, 52%, 0.09)`);
+            auraGrad.addColorStop(1, 'hsla(220, 80%, 10%, 0)');
+            ctx.fillStyle = auraGrad;
+            ctx.beginPath();
+            ctx.arc(0, 0, r * 3.8, 0, Math.PI * 2);
+            ctx.fill();
+
+            // 2. Stage Progress Halo Ring (pure visual gauge, no numbers)
+            ctx.strokeStyle = `hsla(${state.currentHue}, 80%, 75%, 0.14)`;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(0, 0, r * 1.65, 0, Math.PI * 2);
+            ctx.stroke();
+
+            if (progress > 0.01) {
+                ctx.strokeStyle = `hsla(${state.currentHue}, 95%, 75%, 0.65)`;
+                ctx.lineWidth = 2.2;
+                ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.arc(0, 0, r * 1.65, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * progress);
+                ctx.stroke();
+            }
+
+            // 3. Evolving Geometric Petals (Layers increase with stage)
+            const layers = stage + 1;
+            for (let l = 0; l < layers; l++) {
+                const layerRatio = (l + 1) / layers;
+                const petals = 4 + l * 2;
+                const layerRadius = r * (0.65 + l * 0.24);
+                const dir = l % 2 === 0 ? 1 : -1;
+                const rot = state.coreRotation * dir * (1 + l * 0.25);
+
+                ctx.save();
+                ctx.rotate(rot);
+
+                const hue = (state.currentHue + l * 24) % 360;
+                ctx.strokeStyle = `hsla(${hue}, 90%, 72%, ${0.35 + layerRatio * 0.4})`;
+                ctx.fillStyle = `hsla(${hue}, 85%, 60%, ${0.05 + state.corePulse * 0.06})`;
+                ctx.lineWidth = 1.4;
+
+                // Draw interlocking sacred polygon / petal curves
+                ctx.beginPath();
+                for (let i = 0; i <= petals; i++) {
+                    const a = (Math.PI * 2 * i) / petals;
+                    const px = Math.cos(a) * layerRadius;
+                    const py = Math.sin(a) * layerRadius;
+                    if (i === 0) ctx.moveTo(px, py);
+                    else {
+                        const prevA = (Math.PI * 2 * (i - 1)) / petals;
+                        const midA = (prevA + a) * 0.5;
+                        const ctrlR = layerRadius * (1.22 + Math.sin(time * 0.003 + l) * 0.08);
+                        const cxCtrl = Math.cos(midA) * ctrlR;
+                        const cyCtrl = Math.sin(midA) * ctrlR;
+                        ctx.quadraticCurveTo(cxCtrl, cyCtrl, px, py);
+                    }
+                }
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
+
+                // Glowing vertices on outer layers
+                if (l >= 1) {
+                    for (let i = 0; i < petals; i++) {
+                        const a = (Math.PI * 2 * i) / petals;
+                        const vx = Math.cos(a) * layerRadius;
+                        const vy = Math.sin(a) * layerRadius;
+                        ctx.fillStyle = `hsla(${hue}, 100%, 85%, 0.8)`;
+                        ctx.beginPath();
+                        ctx.arc(vx, vy, 1.8, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                }
+
+                ctx.restore();
+            }
+
+            // 4. Inner Luminous Seed Heart
+            const heartGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 0.55);
+            heartGrad.addColorStop(0, '#ffffff');
+            heartGrad.addColorStop(0.45, `hsla(${state.currentHue}, 100%, 82%, 0.9)`);
+            heartGrad.addColorStop(1, `hsla(${state.currentHue}, 90%, 60%, 0)`);
+
+            ctx.fillStyle = heartGrad;
+            ctx.beginPath();
+            ctx.arc(0, 0, r * 0.55, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.restore();
+        }
+
+        function draw(time) {
+            const palette = palettes[Math.min(state.stage, palettes.length - 1)];
+
+            // Deep atmospheric trail clear
+            ctx.fillStyle = palette.bg;
+            ctx.globalAlpha = 0.28;
+            ctx.fillRect(0, 0, width, height);
+            ctx.globalAlpha = 1.0;
+
+            // Subtle twinkling cosmic dust
+            for (let i = 0; i < state.ambientStars.length; i++) {
+                const s = state.ambientStars[i];
+                s.phase += s.speed;
+                const alpha = s.alpha * (0.6 + 0.4 * Math.sin(s.phase));
+                ctx.fillStyle = `rgba(220, 235, 255, ${alpha})`;
+                ctx.beginPath();
+                ctx.arc(s.x, s.y, s.size, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            const cx = width * 0.5;
+            const cy = height * 0.5;
+            const minDim = Math.min(width, height);
+            const coreRadius = minDim * (0.055 + state.stage * 0.008);
+
+            // Visual-only non-verbal cue if user hasn't interacted yet:
+            // A gentle harmonic beckoning ripple between a nearby mote and the core
+            if (state.collected === 0 && state.idleTime > 2.2) {
+                const guideWave = (time * 0.0008) % 1;
+                const guideX = cx + Math.cos(time * 0.001) * (minDim * 0.24) * (1 - guideWave);
+                const guideY = cy + Math.sin(time * 0.001) * (minDim * 0.24) * (1 - guideWave);
+                ctx.strokeStyle = `hsla(${state.currentHue}, 90%, 75%, ${Math.sin(guideWave * Math.PI) * 0.28})`;
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.arc(guideX, guideY, 12 + guideWave * 28, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+
+            // Use additive blending for luminous energy elements
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+
+            // 1. Expanding Harmonic Ripples
+            for (let i = 0; i < state.ripples.length; i++) {
+                const r = state.ripples[i];
+                ctx.strokeStyle = `hsla(${r.hue}, 90%, 72%, ${r.life * 0.45})`;
+                ctx.lineWidth = r.lineWidth * r.life;
+                ctx.beginPath();
+                ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+
+            // 2. Central Geometric Blossom
+            drawSacredBlossom(cx, cy, coreRadius, time);
+
+            // 3. Floating Light Motes & Flowing Ribbons
+            for (let i = 0; i < state.particles.length; i++) {
+                const p = state.particles[i];
+                const pulse = 0.8 + 0.2 * Math.sin(p.phase);
+                const r = p.radius * pulse * (1 + p.energized * 0.45);
+
+                // Draw luminous tail
+                if (p.history.length > 1) {
+                    for (let j = 1; j < p.history.length; j++) {
+                        const ratio = j / p.history.length;
+                        ctx.strokeStyle = `hsla(${p.hue}, 90%, 72%, ${ratio * (0.25 + p.energized * 0.35)})`;
+                        ctx.lineWidth = r * ratio * 1.1;
+                        ctx.lineCap = 'round';
+                        ctx.beginPath();
+                        ctx.moveTo(p.history[j - 1].x, p.history[j - 1].y);
+                        ctx.lineTo(p.history[j].x, p.history[j].y);
+                        ctx.stroke();
+                    }
+                }
+
+                // Draw outer mote halo
+                const glowGrad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 4.2);
+                glowGrad.addColorStop(0, `hsla(${p.hue}, 100%, 88%, 0.95)`);
+                glowGrad.addColorStop(0.35, `hsla(${p.hue}, 95%, 65%, ${0.4 + p.energized * 0.3})`);
+                glowGrad.addColorStop(1, `hsla(${p.hue}, 90%, 50%, 0)`);
+
+                ctx.fillStyle = glowGrad;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, r * 4.2, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Bright white-hot center
+                ctx.fillStyle = '#ffffff';
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, r * 0.65, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Subtle filament tether when energized inside user's gravity well
+                if (state.pointer.active && p.energized > 0.15) {
+                    ctx.strokeStyle = `hsla(${p.hue}, 95%, 78%, ${p.energized * 0.22})`;
+                    ctx.lineWidth = 1;
+                    ctx.beginPath();
+                    ctx.moveTo(p.x, p.y);
+                    ctx.lineTo(state.pointer.x, state.pointer.y);
+                    ctx.stroke();
+                }
+            }
+
+            // 4. Particle Absorption Bursts
+            for (let i = 0; i < state.bursts.length; i++) {
+                const b = state.bursts[i];
+                ctx.fillStyle = `hsla(${b.hue}, 100%, 80%, ${b.life})`;
+                ctx.beginPath();
+                ctx.arc(b.x, b.y, b.size * b.life, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // 5. User Gravity Well & Gesture Trail
+            if (state.pointer.trail.length > 1) {
+                for (let i = 1; i < state.pointer.trail.length; i++) {
+                    const pt0 = state.pointer.trail[i - 1];
+                    const pt1 = state.pointer.trail[i];
+                    ctx.strokeStyle = `hsla(${state.currentAccentHue}, 95%, 76%, ${pt1.life * 0.45})`;
+                    ctx.lineWidth = pt1.life * 6;
+                    ctx.lineCap = 'round';
+                    ctx.beginPath();
+                    ctx.moveTo(pt0.x, pt0.y);
+                    ctx.lineTo(pt1.x, pt1.y);
+                    ctx.stroke();
+                }
+            }
+
+            if (state.pointer.visible) {
+                const px = state.pointer.x;
+                const py = state.pointer.y;
+
+                if (state.pointer.active) {
+                    const wellRadius = minDim * 0.36;
+                    const wellGrad = ctx.createRadialGradient(px, py, 2, px, py, wellRadius);
+                    wellGrad.addColorStop(0, `hsla(${state.currentHue}, 100%, 80%, 0.22)`);
+                    wellGrad.addColorStop(0.4, `hsla(${state.currentAccentHue}, 90%, 60%, 0.06)`);
+                    wellGrad.addColorStop(1, 'hsla(220, 80%, 20%, 0)');
+
+                    ctx.fillStyle = wellGrad;
+                    ctx.beginPath();
+                    ctx.arc(px, py, wellRadius, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    // Rotating harmonic ring around active cursor
+                    ctx.save();
+                    ctx.translate(px, py);
+                    ctx.rotate(time * 0.004);
+                    ctx.strokeStyle = `hsla(${state.currentHue}, 95%, 80%, 0.55)`;
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([8, 8]);
+                    ctx.beginPath();
+                    ctx.arc(0, 0, 26 + Math.sin(time * 0.01) * 3, 0, Math.PI * 2);
+                    ctx.stroke();
+                    ctx.restore();
+                }
+
+                // Minimal glowing cursor orb
+                ctx.fillStyle = `hsla(${state.currentHue}, 100%, 88%, 0.9)`;
+                ctx.beginPath();
+                ctx.arc(px, py, state.pointer.active ? 5.5 : 3.5, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            ctx.restore();
+        }
+
+        // ==========================================
+        // MAIN LOOP
+        // ==========================================
+        function loop(time) {
+            update(time);
+            draw(time);
+            requestAnimationFrame(loop);
+        }
+
+        window.onload = function () {
+            initStars();
+            resetGame();
+            requestAnimationFrame(loop);
+        };
+    </script>
+</body>
+</html>

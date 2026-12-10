@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PULSE</title>
+  <script src="preview-optimizer.js"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background-color: #08090c;
+      cursor: none;
+      touch-action: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <script>
+    /**
+     * AETHER // PULSE (Simplified Pure Edition)
+     * - Pure solid dark background (#08090c), zero UI overlay.
+     * - Blue (#2563eb / #3b82f6) player core = 1 Life.
+     * - Sharp glowing red (#ff1e1e) enemies flying in from screen edges.
+     * - Click/Tap/Space to dash through red enemies; 1-hit shatter & seamless respawn.
+     */
+    (() => {
+      const canvas = document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+
+      let width = window.innerWidth;
+      let height = window.innerHeight;
+      let centerX = width / 2;
+      let centerY = height / 2;
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        width = window.innerWidth;
+        height = window.innerHeight;
+        centerX = width / 2;
+        centerY = height / 2;
+        canvas.width = width * dpr;
+        canvas.height = height * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      window.addEventListener('resize', resize);
+      resize();
+
+      // ==========================================
+      // COLOR PALETTE & PROCEDURAL AUDIO
+      // ==========================================
+      const PLAYER_BLUE = '#2563eb';
+      const PLAYER_BLUE_BRIGHT = '#3b82f6';
+      const ENEMY_RED = '#ff1e1e';
+
+      const audio = {
+        ctx: null,
+        init() {
+          if (!this.ctx) {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (AudioCtx) this.ctx = new AudioCtx();
+          }
+          if (this.ctx && this.ctx.state === 'suspended') {
+            this.ctx.resume();
+          }
+        },
+        playDash() {
+          if (!this.ctx) return;
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(520, now);
+          osc.frequency.exponentialRampToValueAtTime(160, now + 0.14);
+          gain.gain.setValueAtTime(0.16, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.16);
+        },
+        playShatter() {
+          if (!this.ctx) return;
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(220, now);
+          osc.frequency.exponentialRampToValueAtTime(55, now + 0.18);
+          gain.gain.setValueAtTime(0.22, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.2);
+        },
+        playDeath() {
+          if (!this.ctx) return;
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(140, now);
+          osc.frequency.exponentialRampToValueAtTime(28, now + 0.55);
+          gain.gain.setValueAtTime(0.3, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.6);
+        },
+        playRespawn() {
+          if (!this.ctx) return;
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(240, now);
+          osc.frequency.exponentialRampToValueAtTime(580, now + 0.24);
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.27);
+        }
+      };
+
+      // ==========================================
+      // GAME STATE & ENTITIES
+      // ==========================================
+      const state = {
+        dead: false,
+        respawnTimer: 0,
+        survivalTime: 0,
+        difficulty: 0,
+        spawnTimer: 0.4,
+        hitStop: 0,
+        shake: 0
+      };
+
+      const player = {
+        x: centerX,
+        y: centerY,
+        vx: 0,
+        vy: 0,
+        radius: 13,
+        dashTimer: 0,
+        dashCooldown: 0,
+        spawnInvuln: 0.9,
+        trail: []
+      };
+
+      let enemies = [];
+      let particles = [];
+
+      // ==========================================
+      // INPUT HANDLING (Keyboard Only)
+      // ==========================================
+      const input = {
+        keys: {},
+        dashTriggered: false
+      };
+
+      window.addEventListener('keydown', (e) => {
+        audio.init();
+        input.keys[e.code] = true;
+        if (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+          input.dashTriggered = true;
+        }
+      });
+
+      window.addEventListener('keyup', (e) => {
+        input.keys[e.code] = false;
+      });
+
+      // ==========================================
+      // PARTICLE & SPAWN HELPERS
+      // ==========================================
+      function spawnParticles(x, y, count, color, minSpeed, maxSpeed, maxRadius) {
+        for (let i = 0; i < count; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = minSpeed + Math.random() * (maxSpeed - minSpeed);
+          const life = 0.28 + Math.random() * 0.42;
+          particles.push({
+            x,
+            y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            radius: 1.5 + Math.random() * (maxRadius - 1.5),
+            color,
+            life,
+            maxLife: life
+          });
+        }
+      }
+
+      function updateParticles(dt) {
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const p = particles[i];
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vx *= Math.pow(0.08, dt);
+          p.vy *= Math.pow(0.08, dt);
+          p.life -= dt;
+          if (p.life <= 0) {
+            particles.splice(i, 1);
+          }
+        }
+      }
+
+      function spawnEnemy() {
+        const margin = 40;
+        const side = Math.floor(Math.random() * 4);
+        let x, y;
+
+        if (side === 0) {
+          x = Math.random() * width;
+          y = -margin;
+        } else if (side === 1) {
+          x = width + margin;
+          y = Math.random() * height;
+        } else if (side === 2) {
+          x = Math.random() * width;
+          y = height + margin;
+        } else {
+          x = -margin;
+          y = Math.random() * height;
+        }
+
+        // Aim generally toward the player with slight spread
+        const aimAngle = Math.atan2(player.y - y, player.x - x) + (Math.random() - 0.5) * 0.45;
+        const speed = 210 + state.difficulty * 190 + Math.random() * 90;
+        const isLarge = Math.random() < Math.min(0.32, 0.1 + state.difficulty * 0.15);
+
+        enemies.push({
+          x,
+          y,
+          vx: Math.cos(aimAngle) * speed,
+          vy: Math.sin(aimAngle) * speed,
+          angle: aimAngle,
+          radius: isLarge ? 16 : 9,
+          isLarge,
+          turnRate: isLarge ? 1.8 : 2.6
+        });
+      }
+
+      function respawnPlayer() {
+        state.dead = false;
+        state.respawnTimer = 0;
+        state.survivalTime = 0;
+        state.difficulty = 0;
+        state.spawnTimer = 0.5;
+
+        player.x = centerX;
+        player.y = centerY;
+        player.vx = 0;
+        player.vy = 0;
+        player.dashTimer = 0;
+        player.dashCooldown = 0;
+        player.spawnInvuln = 0.9;
+        player.trail = [];
+
+        enemies = [];
+        audio.playRespawn();
+        spawnParticles(centerX, centerY, 24, PLAYER_BLUE_BRIGHT, 50, 220, 4);
+      }
+
+      // ==========================================
+      // UPDATE LOOP
+      // ==========================================
+      function update(dt) {
+        if (state.hitStop > 0) {
+          state.hitStop -= dt;
+          state.shake = Math.max(0, state.shake - dt * 50);
+          return;
+        }
+
+        state.shake = Math.max(0, state.shake - dt * 55);
+
+        // Seamless respawn sequence after 1-hit death
+        if (state.dead) {
+          state.respawnTimer += dt;
+          updateParticles(dt * 0.55);
+          if (state.respawnTimer >= 1.0) {
+            respawnPlayer();
+          }
+          return;
+        }
+
+        state.survivalTime += dt;
+        state.difficulty = Math.min(1.5, state.survivalTime * 0.025);
+
+        if (player.dashCooldown > 0) player.dashCooldown = Math.max(0, player.dashCooldown - dt);
+        if (player.dashTimer > 0) player.dashTimer = Math.max(0, player.dashTimer - dt);
+        if (player.spawnInvuln > 0) player.spawnInvuln = Math.max(0, player.spawnInvuln - dt);
+
+        // Movement Input
+        let moveX = 0;
+        let moveY = 0;
+        if (input.keys['KeyW'] || input.keys['ArrowUp']) moveY -= 1;
+        if (input.keys['KeyS'] || input.keys['ArrowDown']) moveY += 1;
+        if (input.keys['KeyA'] || input.keys['ArrowLeft']) moveX -= 1;
+        if (input.keys['KeyD'] || input.keys['ArrowRight']) moveX += 1;
+
+        if (moveX !== 0 || moveY !== 0) {
+          const len = Math.hypot(moveX, moveY);
+          moveX /= len;
+          moveY /= len;
+          const accel = player.dashTimer > 0 ? 4400 : 2800;
+          player.vx += moveX * accel * dt;
+          player.vy += moveY * accel * dt;
+        }
+
+        // Dash execution (Unlimited)
+        if (input.dashTriggered) {
+          input.dashTriggered = false;
+          player.dashTimer = 0.22;
+          player.dashCooldown = 0;
+          state.shake = Math.max(state.shake, 5);
+          audio.playDash();
+          spawnParticles(player.x, player.y, 16, PLAYER_BLUE_BRIGHT, 70, 240, 4);
+
+          const speed = Math.hypot(player.vx, player.vy);
+          if (speed > 20) {
+            player.vx = (player.vx / speed) * 860;
+            player.vy = (player.vy / speed) * 860;
+          } else {
+            player.vy = -860;
+          }
+        }
+
+        // Damping & Velocity Cap
+        const damping = player.dashTimer > 0 ? 0.04 : 0.0012;
+        player.vx *= Math.pow(damping, dt);
+        player.vy *= Math.pow(damping, dt);
+
+        const maxSpeed = player.dashTimer > 0 ? 940 : 460;
+        const curSpeed = Math.hypot(player.vx, player.vy);
+        if (curSpeed > maxSpeed) {
+          player.vx = (player.vx / curSpeed) * maxSpeed;
+          player.vy = (player.vy / curSpeed) * maxSpeed;
+        }
+
+        player.x += player.vx * dt;
+        player.y += player.vy * dt;
+
+        // Keep player within screen bounds
+        const pad = player.radius + 4;
+        if (player.x < pad) { player.x = pad; player.vx *= -0.4; }
+        if (player.x > width - pad) { player.x = width - pad; player.vx *= -0.4; }
+        if (player.y < pad) { player.y = pad; player.vy *= -0.4; }
+        if (player.y > height - pad) { player.y = height - pad; player.vy *= -0.4; }
+
+        // Motion trail
+        player.trail.unshift({
+          x: player.x,
+          y: player.y,
+          dash: player.dashTimer > 0
+        });
+        if (player.trail.length > 14) {
+          player.trail.pop();
+        }
+
+        // Enemy Spawning
+        state.spawnTimer -= dt;
+        if (state.spawnTimer <= 0) {
+          spawnEnemy();
+          const baseInterval = Math.max(0.24, 0.78 - state.difficulty * 0.34);
+          state.spawnTimer = baseInterval * (0.75 + Math.random() * 0.5);
+        }
+
+        // Update Enemies & Check Collisions
+        for (let i = enemies.length - 1; i >= 0; i--) {
+          const e = enemies[i];
+
+          // Persistent homing chase (never despawns until destroyed)
+          const desiredAngle = Math.atan2(player.y - e.y, player.x - e.x);
+          let diff = desiredAngle - e.angle;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+
+          const spd = Math.hypot(e.vx, e.vy);
+          e.angle += Math.sign(diff) * Math.min(Math.abs(diff), e.turnRate * dt);
+          e.vx = Math.cos(e.angle) * spd;
+          e.vy = Math.sin(e.angle) * spd;
+
+          e.x += e.vx * dt;
+          e.y += e.vy * dt;
+
+          // Collision Detection
+          const dist = Math.hypot(player.x - e.x, player.y - e.y);
+          if (dist < player.radius + e.radius - 2) {
+            if (player.dashTimer > 0) {
+              // Dash shatters red enemy
+              state.hitStop = 0.035;
+              state.shake = Math.max(state.shake, 11);
+              audio.playShatter();
+              spawnParticles(e.x, e.y, 26, ENEMY_RED, 80, 320, 4.5);
+              enemies.splice(i, 1);
+            } else if (player.spawnInvuln <= 0) {
+              // 1-Hit Death: Shatter blue player core
+              state.dead = true;
+              state.respawnTimer = 0;
+              state.hitStop = 0.07;
+              state.shake = 22;
+              audio.playDeath();
+
+              spawnParticles(player.x, player.y, 55, PLAYER_BLUE_BRIGHT, 70, 420, 5.5);
+              spawnParticles(e.x, e.y, 24, ENEMY_RED, 60, 300, 4.5);
+              enemies.splice(i, 1);
+              break;
+            }
+          }
+        }
+
+        updateParticles(dt);
+      }
+
+      // ==========================================
+      // RENDER LOOP
+      // ==========================================
+      function render() {
+        ctx.save();
+
+        // Screen shake offset
+        if (state.shake > 0.1) {
+          const sx = (Math.random() - 0.5) * state.shake;
+          const sy = (Math.random() - 0.5) * state.shake;
+          ctx.translate(sx, sy);
+        }
+
+        // Pure solid dark background
+        ctx.fillStyle = '#08090c';
+        ctx.fillRect(-30, -30, width + 60, height + 60);
+
+        // 1. Red Enemies
+        for (const e of enemies) {
+          ctx.save();
+          ctx.translate(e.x, e.y);
+          ctx.rotate(e.angle);
+
+          ctx.shadowBlur = 14;
+          ctx.shadowColor = ENEMY_RED;
+          ctx.fillStyle = ENEMY_RED;
+          ctx.strokeStyle = ENEMY_RED;
+          ctx.lineWidth = 1.6;
+
+          ctx.beginPath();
+          if (e.isLarge) {
+            // Sharp diamond-dart silhouette
+            ctx.moveTo(e.radius * 1.35, 0);
+            ctx.lineTo(-e.radius * 0.4, e.radius * 0.95);
+            ctx.lineTo(-e.radius * 1.05, 0);
+            ctx.lineTo(-e.radius * 0.4, -e.radius * 0.95);
+          } else {
+            // Sleek red shard triangle
+            ctx.moveTo(e.radius * 1.5, 0);
+            ctx.lineTo(-e.radius * 1.0, e.radius * 0.85);
+            ctx.lineTo(-e.radius * 0.55, 0);
+            ctx.lineTo(-e.radius * 1.0, -e.radius * 0.85);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 2. Particles
+        for (const p of particles) {
+          const alpha = Math.max(0, p.life / p.maxLife);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.shadowBlur = 10;
+          ctx.shadowColor = p.color;
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.radius * alpha, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // 3. Player (Pure Blue Core)
+        if (!state.dead) {
+          // Blue Dash / Motion Trail
+          for (let i = 0; i < player.trail.length; i++) {
+            const pt = player.trail[i];
+            const ratio = 1 - i / player.trail.length;
+            ctx.globalAlpha = pt.dash ? ratio * 0.6 : ratio * 0.28;
+            ctx.fillStyle = pt.dash ? PLAYER_BLUE_BRIGHT : PLAYER_BLUE;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, player.radius * ratio * (pt.dash ? 1.15 : 0.85), 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+
+          const blink = player.spawnInvuln > 0 && Math.floor(state.survivalTime * 22) % 2 === 0;
+          if (!blink) {
+            ctx.save();
+            ctx.translate(player.x, player.y);
+            ctx.shadowBlur = player.dashTimer > 0 ? 26 : 16;
+            ctx.shadowColor = PLAYER_BLUE_BRIGHT;
+            ctx.fillStyle = player.dashTimer > 0 ? PLAYER_BLUE_BRIGHT : PLAYER_BLUE;
+            ctx.beginPath();
+            ctx.arc(0, 0, player.radius, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+
+        ctx.restore();
+      }
+
+      // ==========================================
+      // MAIN ANIMATION LOOP
+      // ==========================================
+      let lastTime = performance.now();
+      function loop(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+
+        update(dt);
+        render();
+
+        requestAnimationFrame(loop);
+      }
+
+      window.onload = () => {
+        lastTime = performance.now();
+        requestAnimationFrame(loop);
+      };
+    })();
+  </script>
+</body>
+</html>
