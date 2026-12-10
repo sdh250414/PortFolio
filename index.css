@@ -1,3 +1,8 @@
+:root {
+	--box-size: 255px;
+	--control-size: 80px;
+}
+
 * {
 	box-sizing: border-box;
 	margin: 0;
@@ -31,32 +36,191 @@ body {
 	background-color: #ffffff;
 }
 
-.expand-overlay {
-	position: absolute;
-	top: 20px;
-	right: 20px;
-	width: 120px;
-	height: 120px;
-	background-color: #ffffff;
+.intro-curtain {
+	position: fixed;
+	inset: 0;
+	background-color: #000000;
+	z-index: 50;
 	pointer-events: none;
+	transition: opacity 0.25s ease;
+}
+
+.intro-dim-overlay {
+	position: fixed;
+	inset: 0;
+	pointer-events: none;
+	z-index: 45;
 	opacity: 0;
+	background: radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0.25) 0px, rgba(0, 0, 0, 0.96) 260px);
+}
+
+.intro-lamp-actor {
+	position: fixed;
+	left: 50%;
+	top: 50%;
+	width: var(--control-size);
+	height: var(--control-size);
+	transform: translate(-50%, -50%);
+	z-index: 60;
+	opacity: 0;
+	pointer-events: none;
+	will-change: left, top, transform, opacity;
+}
+
+.intro-lamp-actor.interactive {
+	pointer-events: auto;
+	cursor: pointer;
+}
+
+.intro-cord {
+	position: absolute;
+	left: 50%;
+	top: -65vh;
+	bottom: auto;
+	width: 2px;
+	height: 65vh;
+	background: linear-gradient(to bottom, rgba(160, 160, 160, 0.4), rgba(220, 220, 220, 0.95));
+	transform: translateX(-50%) rotate(0deg);
+	transform-origin: top center;
+	pointer-events: none;
 	z-index: 1;
 }
 
-.target-zone {
-	position: absolute;
-	top: 20px;
-	right: 20px;
-	width: 120px;
-	height: 120px;
+.intro-cord.retracting {
+	position: fixed;
+	bottom: auto;
+	transform-origin: top center;
+	z-index: 60;
+	animation: cordWobbleAndRetract 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes cordWobbleAndRetract {
+	0% {
+		transform: translateX(-50%) rotate(0deg) scaleY(1);
+		opacity: 1;
+	}
+	16% {
+		transform: translateX(-50%) rotate(9deg) scaleY(0.86);
+		opacity: 1;
+	}
+	34% {
+		transform: translateX(-50%) rotate(-7deg) scaleY(0.66);
+		opacity: 1;
+	}
+	52% {
+		transform: translateX(-50%) rotate(4.5deg) scaleY(0.42);
+		opacity: 0.95;
+	}
+	70% {
+		transform: translateX(-50%) rotate(-2deg) scaleY(0.2);
+		opacity: 0.85;
+	}
+	86% {
+		transform: translateX(-50%) rotate(0.5deg) scaleY(0.05);
+		opacity: 0.5;
+	}
+	100% {
+		transform: translateX(-50%) rotate(0deg) scaleY(0);
+		opacity: 0;
+	}
+}
+
+.intro-lamp-img {
+	position: relative;
+	z-index: 2;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
 	border-radius: 0;
-	z-index: 100;
-	cursor: pointer;
+	display: block;
+	background-color: transparent !important;
+	border: none !important;
+	user-select: none;
+	-webkit-user-drag: none;
+}
+
+.control-box.awaiting-dock .pip-control-img {
+	opacity: 0;
+}
+
+.expand-canvas {
+	position: fixed;
+	inset: 0;
+	width: 100vw;
+	height: 100vh;
+	pointer-events: none;
+	opacity: 0;
+	z-index: 55;
+}
+
+.follower {
+	position: absolute;
+	width: var(--box-size);
+	height: var(--box-size);
+	cursor: grab;
+	touch-action: none;
+	border-radius: 0;
+	z-index: 10;
+	display: block;
+	background-color: #ffffff;
+	border: 3px solid transparent;
+	box-sizing: border-box;
+	transform-origin: center center;
+	will-change: transform, left, top;
+	overflow: hidden;
+
+	user-select: none;
+	-webkit-user-drag: none;
+	-khtml-user-drag: none;
+	-moz-user-drag: none;
+	-o-user-drag: none;
+
+	transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.game-box {
+	background-color: #000000;
+}
+
+.game-viewport {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	pointer-events: none;
+	background-color: #000000;
+}
+
+.game-frame {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	border: none;
+	pointer-events: none;
+	transform-origin: center center;
+	background-color: #000000;
+	display: block;
+	image-rendering: auto;
+}
+
+.game-interaction-shield {
+	position: absolute;
+	inset: 0;
+	z-index: 5;
+	background: transparent;
+}
+
+.control-box {
+	width: var(--control-size);
+	height: var(--control-size);
 	overflow: hidden;
 	display: flex;
 	justify-content: center;
 	align-items: center;
-	background-color: transparent;
+	background-color: #ffffff;
+	border: 0px solid transparent;
+	z-index: 20;
 }
 
 .pip-control-img {
@@ -65,40 +229,220 @@ body {
 	object-fit: cover;
 	border-radius: 0;
 	display: block;
-	transition: transform 0.1s ease;
+	pointer-events: none;
+	transition: transform 0.12s ease, opacity 0.15s ease;
 
 	user-select: none;
 	-webkit-user-drag: none;
 }
 
-.target-zone:active .pip-control-img {
-	transform: scale(0.96);
+.control-box.pressing .pip-control-img {
+	transform: scale(0.95);
 }
 
-.follower {
-	position: absolute;
-	width: 100px;
-	height: auto;
-	cursor: grab;
-	touch-action: none;
-	border-radius: 0;
-	z-index: 10;
-
-	user-select: none;
-	-webkit-user-drag: none;
-	-khtml-user-drag: none;
-	-moz-user-drag: none;
-	-o-user-drag: none;
-
-	transition: background-color 0.3s ease, border 0.3s ease, padding 0.3s ease;
-}
-
-.follower.stroke-bg {
-	background-color: #000000 !important;
+.follower.stroke-bg,
+.control-box.stroke-bg {
+	background-color: #ffffff !important;
 	border: 3px solid #000000;
-	padding: 4px;
+}
+
+.game-box.stroke-bg .game-viewport {
+	background-color: #ffffff;
 }
 
 .follower:active {
 	cursor: grabbing;
+}
+
+/* 기존 프리뷰 iframe을 DOM 이동 없이 그대로 전체화면 확장 (진행 상태 유지) */
+.game-box.is-fullscreen {
+	position: fixed !important;
+	inset: 0 !important;
+	left: 0 !important;
+	top: 0 !important;
+	width: 100vw !important;
+	height: 100vh !important;
+	transform: none !important;
+	z-index: 120 !important;
+	border: none !important;
+	background-color: #000000 !important;
+	cursor: default !important;
+	transition: none !important;
+	will-change: clip-path;
+}
+
+.game-box.is-fullscreen .game-viewport {
+	pointer-events: auto !important;
+	background-color: #000000 !important;
+}
+
+.game-box.is-fullscreen .game-frame {
+	left: 0 !important;
+	top: 0 !important;
+	width: 100% !important;
+	height: 100% !important;
+	transform: none !important;
+	pointer-events: auto !important;
+}
+
+.game-box.is-fullscreen .game-interaction-shield {
+	display: none !important;
+}
+
+.fullscreen-game-overlay {
+	position: fixed;
+	inset: 0;
+	width: 100vw;
+	height: 100vh;
+	z-index: 125;
+	background-color: transparent;
+	pointer-events: none;
+	opacity: 0;
+	clip-path: circle(0px at 50% 50%);
+	will-change: clip-path, opacity;
+}
+
+.fullscreen-game-overlay.active {
+	opacity: 1;
+}
+
+.game-transition-flash {
+	position: fixed;
+	inset: 0;
+	background-color: #ffffff;
+	opacity: 0;
+	pointer-events: none;
+	z-index: 126;
+	transition: opacity 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.game-transition-flash.visible {
+	opacity: 1;
+	pointer-events: auto;
+}
+
+.fullscreen-close-btn {
+	position: fixed;
+	top: 20px;
+	right: 20px;
+	width: 44px;
+	height: 44px;
+	border: 2px solid #000000;
+	background-color: #ffffff;
+	color: #000000;
+	font-size: 20px;
+	font-weight: 700;
+	line-height: 1;
+	cursor: pointer;
+	pointer-events: none;
+	z-index: 130;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.fullscreen-game-overlay.active .fullscreen-close-btn {
+	pointer-events: auto;
+}
+
+.fullscreen-close-btn:hover {
+	background-color: #000000;
+	color: #ffffff;
+	transform: scale(1.06);
+}
+
+/* 좌측 하단 이메일: 배경색(검정/흰색) 적응 + 느리고 한 번씩만 지나가는 파란 빛 효과 */
+.contact-email {
+	position: fixed;
+	left: 26px;
+	bottom: 22px;
+	z-index: 35;
+	display: inline-block;
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+	font-size: 14px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	text-decoration: none;
+	color: rgba(241, 245, 249, 0.78);
+	transition: color 0.3s ease, transform 0.25s ease;
+}
+
+.drag-container.pip-active-bg .contact-email,
+.contact-email.on-light-bg {
+	color: rgba(15, 23, 42, 0.82);
+}
+
+.contact-email:hover {
+	color: #ffffff;
+	transform: translateY(-1px);
+}
+
+.drag-container.pip-active-bg .contact-email:hover,
+.contact-email.on-light-bg:hover {
+	color: #020617;
+}
+
+.contact-email::after {
+	content: attr(data-text);
+	position: absolute;
+	left: 0;
+	top: 0;
+	width: 100%;
+	height: 100%;
+	background: linear-gradient(
+		110deg,
+		transparent 0%,
+		transparent 41%,
+		#38bdf8 48%,
+		#60a5fa 52%,
+		transparent 59%,
+		transparent 100%
+	);
+	background-size: 300% 100%;
+	background-repeat: no-repeat;
+	background-position: 100% 0;
+	-webkit-background-clip: text;
+	background-clip: text;
+	color: transparent;
+	filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.85));
+	pointer-events: none;
+	animation: emailBlueSweep 13s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+.drag-container.pip-active-bg .contact-email::after,
+.contact-email.on-light-bg::after {
+	background: linear-gradient(
+		110deg,
+		transparent 0%,
+		transparent 41%,
+		#0284c7 48%,
+		#2563eb 52%,
+		transparent 59%,
+		transparent 100%
+	);
+	background-size: 300% 100%;
+	background-repeat: no-repeat;
+	-webkit-background-clip: text;
+	background-clip: text;
+	color: transparent;
+	filter: drop-shadow(0 0 6px rgba(37, 99, 235, 0.45));
+}
+
+@keyframes emailBlueSweep {
+	0%, 68% {
+		background-position: 100% 0;
+		opacity: 0;
+	}
+	72% {
+		opacity: 1;
+	}
+	96% {
+		background-position: 0% 0;
+		opacity: 1;
+	}
+	100% {
+		background-position: 0% 0;
+		opacity: 0;
+	}
 }
